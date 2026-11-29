@@ -222,9 +222,11 @@ class Engine:
         def presentation(ranking):
             return [deepcopy(by_version[row['version']]) for row in ranking if row['version'] in by_version]
         probe = context.get('search_probe')
+        swap_pair = []
         if probe and index == 0:
-            # The structural cell reorders only the semantic top-k tools.
-            result['rankings'][1.0] = sorted(result['rankings'][0.0], key=lambda row: -row['structure'])
+            from control.search import adjacent
+            visible_tools = [row for row in result['rankings'][0.0] if row['version'] in by_version]
+            result['rankings'][1.0], swap_pair = adjacent(visible_tools) if result['edge_support'] else (visible_tools, [])
         classes = bandit.payloads(result['rankings'], lambda ranking: json.dumps(dict(task=view, tools=presentation(ranking)),
             sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False))
         eligible = (context['split'] == 'train' and self.options['variant'] in fusion.LEARNED and self.options['fixed_alpha'] is None and
@@ -277,7 +279,8 @@ class Engine:
         if probe:
             output['probe_presentation'] = dict(turn=turn, payload_hash=output['payload_hash'],
                 semantic_payload_hash=output['semantic_payload_hash'], candidate_hash=dynamic.digest(result['candidates']),
-                versions=output['exposure']['selected']['versions'])
+                versions=output['exposure']['selected']['versions'], semantic_versions=output['exposure']['semantic']['versions'],
+                proposed_pair=swap_pair)
         telemetry = dict(event='contextual_retrieval', task_id=context['task_id'], split=context['split'], turn=turn,
             phase=self.phase, snapshot=self.snapshot, actor=self.actor, alpha=output['alpha'], marked=output['marked'],
             edge_support=output['edge_support'], payload_hash=output['payload_hash'], semantic_payload_hash=output['semantic_payload_hash'], abstention=output['abstention'],

@@ -634,6 +634,104 @@ class FatigueTests(unittest.TestCase):
         self.assertEqual(paired['per_seed']['52']['reference_failures'], 0)
 
 class SearchEvidenceTests(unittest.TestCase):
+    def test_adjacent_swap_uses_one_supported_direction(self):
+        def tool(name, edges):
+            return dict(canonical=name, version=name, edges=[dict(source=name, target=target,
+                weight=weight, mass=mass, cold_start_blind=False) for target, weight, mass in edges])
+        ranking = [tool('a', [('b', .3, 1)]), tool('b', [('a', .5, 1)]),
+            tool('c', [('b', .7, 1)]), tool('d', [('c', .99, 0), ('a', 1., 1)])]
+        ordered, pair = search.adjacent(ranking)
+        self.assertEqual(pair, ['b', 'c'])
+        self.assertEqual([row['version'] for row in ordered], list('acbd'))
+        self.assertEqual([row['version'] for row in ranking], list('abcd'))
+        self.assertEqual(search.adjacent([ranking[0], ranking[3]])[1], ['a', 'd'])
+        self.assertEqual(search.adjacent([ranking[2], ranking[3]])[1], [])
+        self.assertEqual(search.adjacent([]), ([], []))
+
+    def test_next_input_restores_only_the_first_observation(self):
+        history = [[1], [2], [7, 8]]
+        default = [8, 7, 6]
+        self.assertEqual(search.prompt_history(history, default), history)
+        history.extend([[9], [10]])
+        self.assertEqual(search.prompt_history(history, default), [[1], [2], default, [9], [10]])
+        history.extend([[11], [12]])
+        self.assertEqual(search.prompt_history(history, default)[3:], history[3:])
+        self.assertEqual(history[2], [7, 8])
+
+    def test_presentation_rejects_persistent_history_and_nonadjacent_swaps(self):
+        base, changed = 'a'*64, 'b'*64
+        first = dict(semantic_versions=list('abc'), versions=list('bac'), proposed_pair=list('ab'),
+            visible_prompt_sha256=changed, candidate_hash=base, payload_hash=changed, semantic_payload_hash=base,
+            history=dict(prefix_tokens=changed, semantic_prefix_tokens=base, prompt_tokens=changed))
+        later = dict(first, versions=list('abc'), proposed_pair=[], payload_hash=base)
+        with self.assertRaisesRegex(ValueError, 'return to semantic'):
+            search.check_presentations('new_structural', [first, later], 2)
+        later['history'] = dict(first['history'], prefix_tokens=base)
+        self.assertEqual(search.check_presentations('new_structural', [first, later], 2), base)
+        with self.assertRaisesRegex(ValueError, 'adjacent'):
+            search.check_presentations('new_structural', [dict(first, proposed_pair=list('ac'))], 1)
+        with self.assertRaisesRegex(ValueError, 'assigned'):
+            search.check_presentations('old_semantic', [first], 1)
+
+    def test_first_completion_counts_calls_until_the_support_is_visible(self):
+        def event(turn, visible, fresh):
+            return dict(turn=turn, visible=visible, first_seen=fresh, returned=visible, topk=3, delivery_checked=True)
+        events = [event(1, ['a'], ['a']), event(2, [], []), event(3, ['b'], ['b']),
+            event(3, [], []), event(4, ['a'], [])]
+        self.assertEqual(search.completion(events, [['a'], ['b']], 6), (4, [0, 0, 0, 1, 1, 1]))
+        self.assertEqual(search.completion(events, [['a']], 6), (1, [1]*6))
+        self.assertEqual(search.completion(events, [['c']], 6), (None, [0]*6))
+        events[2]['delivery_checked'] = False
+        with self.assertRaisesRegex(ValueError, 'delivered'):
+            search.completion(events, [['a'], ['b']], 6)
+
+    def test_four_cell_panel_measures_delay_before_completion(self):
+        base, changed = 'a'*64, 'b'*64
+        documents = ['Page A\nFirst hop', 'Page B\nSecond hop']
+        keys = list(map(search.digest, documents))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            corpus = root/'corpus.jsonl'
+            corpus.write_text(''.join(json.dumps(dict(contents=text))+'\n' for text in documents), encoding='utf-8')
+            revision = search.revision(corpus)
+            first = dict(query='start', topk=1, corpus_revision=revision, index_revision=base,
+                hits=[dict(rank=1, passage_id=keys[0], reference=search.render(documents[0]))])
+            spec = dict(format=search.FORMAT, endpoint='http://localhost/retrieve', budget=4,
+                corpus_revision=revision, index_revision=base, checkpoints=dict(old='old', new='new', bank='bank'),
+                prefixes={base: dict(plan='fixed plan', search=first)})
+            exports = {}
+            for cell in search.CELLS:
+                swapped = cell.endswith('_structural')
+                stamp = changed if swapped else base
+                probe = dict(intervention=search.INTERVENTION, cell=cell, task=base, split='validation', bank=base,
+                    checkpoint=changed if cell.startswith('new_') else base, source_sha256=base, environment_sha256=base,
+                    protocol_sha256=search.canonical_hash(spec), prefix_sha256=base, budget=4,
+                    corpus_revision=revision, index_revision=base)
+                completion_call = {'old_structural': 2, 'new_semantic': 2, 'new_structural': 3}.get(cell)
+                events, selections = [], []
+                for call in range(1, 5):
+                    hits = [keys[0]] if call == 1 else [keys[1]] if call == completion_call else []
+                    events.append(dict(query='start' if call == 1 else str(call), topk=1, turn=call,
+                        prefix=call == 1, returned=hits, visible=hits, first_seen=hits, delivery_checked=True,
+                        corpus_revision=revision, index_revision=base))
+                    order = stamp if call == 1 else base
+                    selections.append(dict(versions=list('ba' if order == changed else 'ab'), semantic_versions=list('ab'),
+                        proposed_pair=list('ab') if call == 1 else [], candidate_hash=base, semantic_payload_hash=base,
+                        payload_hash=order, visible_prompt_sha256=order,
+                        history=dict(prefix_tokens=order, semantic_prefix_tokens=base, prompt_tokens=order)))
+                row = dict(question_sha256=base, search_probe=probe, document_searches=events, tool_list_selections=selections,
+                    actor_decisions=4, actor_input_tokens=10, actor_output_tokens=4, output='<answer>yes</answer>')
+                exports[cell] = root/(cell+'.jsonl')
+                exports[cell].write_text(json.dumps(row)+'\n', encoding='utf-8')
+            result = search.panel(spec, {base: dict(facts=[[key] for key in keys], answers=['yes'])}, corpus, exports)
+        scores = result['paired'][0]['scores']
+        self.assertIsNone(scores['old_semantic']['first_complete_call'])
+        self.assertEqual(scores['new_structural']['first_complete_call'], 3)
+        self.assertEqual(scores['new_semantic']['first_complete_call'], 2)
+        self.assertEqual(scores['new_semantic']['calls'], scores['new_structural']['calls'])
+        self.assertEqual(result['curves'][3]['replaced_with_extra_searches'], 1)
+        self.assertEqual(result['summary']['old_semantic']['evidence_completion']['incomplete'], 1)
+
     def test_only_delivered_passages_can_be_first_seen(self):
         records = [{'document': {'contents': f'Title {i}\nBody {i}'}} for i in range(3)]
         output, receipt = search.response('bridge', 2, {'result': [records]})

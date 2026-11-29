@@ -43,12 +43,26 @@ def append_observations(su, infos, dones, names, scores, indices):
     tokens = su.tokenizer(infos, truncation=not strict, max_length=su.max_tool_response_length).input_ids
     if strict and any(len(row) > su.max_tool_response_length for row in tokens):
         raise ValueError('Visible tool observation exceeds the frozen tool-response budget; refusing hidden truncation')
-    sequences, active = [], []
+    sequences, active, pending = [], [], []
+    probe = getattr(su, 'search_probe_enabled', False)
+    if probe:
+        from control.search import prompt_history
     for offset, index in enumerate(indices):
         if dones[offset]:
             continue
-        su.loop_responses_token[index].append(tokens[offset])
-        sequences.append(list(itertools.chain.from_iterable(su.loop_responses_token[index])))
+        blocks = su.loop_responses_token[index]
+        blocks.append(tokens[offset])
+        if probe:
+            blocks = prompt_history(blocks, su.semantic_prefix_tokens[index])
+        sequence = list(itertools.chain.from_iterable(blocks))
+        sequences.append(sequence)
+        if strict and (probe or any(name in ('search', 'search-search') for name in names[offset] or ())):
+            receipt = (su.env_object.plan_list[index]['_runtime_context'], infos[offset])
+            if probe:
+                receipt += (dict(prefix_tokens=snapshot_hash(blocks[2]),
+                    semantic_prefix_tokens=snapshot_hash(su.semantic_prefix_tokens[index]),
+                    prompt_tokens=snapshot_hash(sequence), length=len(sequence)),)
+            pending.append(receipt)
         active.append(index)
         su.tool_use[index].append(scores[offset])
         su.mcp_ids[index].append(names[offset])
@@ -58,10 +72,7 @@ def append_observations(su, infos, dones, names, scores, indices):
     if strict and any(len(row) > limit for row in sequences):
         raise ValueError('Official full visible history exceeds context budget; no reward emitted, increase common budget in a new run')
     if strict:
-        su.pending_visible = [(su.env_object.plan_list[index]['_runtime_context'], infos[offset])
-            for offset, index in enumerate(indices) if not dones[offset] and (
-                getattr(su, 'search_probe_enabled', False) or any(
-                    name in ('search', 'search-search') for name in names[offset] or ()))]
+        su.pending_visible = pending
     width = max(map(len, sequences)) if strict else max(max(map(len, sequences)), su.config_prompt_length)
     ids = torch.tensor([[su.pad_token_id]*(width-len(seq))+seq for seq in sequences], dtype=torch.int64)
     attention = ids != su.pad_token_id
@@ -112,10 +123,13 @@ def prime_search(su, prompts, spec):
         su.env_object.plan_list.append({'_runtime_context': identity, '_policy_plan': None})
         start.append([{'role': 'tool', 'name': 'search-search', 'content': prefix_text(first)}])
     async def render_prefix():
-        return await asyncio.gather(*[su.env_object._process_single_prompt(
-            observation, su.tokenizer, 'tool_call', plan, False, 1, 1, ['search-search'])
+        return await asyncio.gather(*[asyncio.to_thread(su.env_object.tool_manager.search_prefix,
+            observation, su.tokenizer, plan['_runtime_context'])
             for observation, plan in zip(start, su.env_object.plan_list)])
     rendered = asyncio.run(render_prefix())
+    su.semantic_prefix_tokens = su.tokenizer([default for _, default in rendered], truncation=False).input_ids
+    if any(not ids or len(ids) > su.max_tool_response_length for ids in su.semantic_prefix_tokens):
+        raise ValueError('The default prefix must fit the same tool-response budget')
     return append_observations(su, [row[0] for row in rendered], [False]*su.batch_size,
         [['search-search'] for _ in start], [0.]*su.batch_size, list(range(su.batch_size)))
 

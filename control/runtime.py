@@ -373,20 +373,21 @@ class Runtime:
         search.validate(first_search, identified=True)
         identity = self.begin(question, plan, split='validation')
         context = self.context(identity)
-        context['search_probe'] = {**probe, 'task': task}
+        context['search_probe'] = {**probe, 'task': task, 'intervention': search.INTERVENTION}
         self.assistant(identity, plan)
         search.observe(context, first_search, prefix=True)
         context['history'].append(dict(role='tool', name='search-search', content=search.prefix_text(first_search)))
         return identity
 
-    def search_delivered(self, identity, rendered):
+    def search_delivered(self, identity, rendered, history=None):
         from control.search import delivered, digest
         context = self.active_context(identity)
         delivered(context, rendered)
         if context.get('search_probe'):
             row = context['selection_cache'].get(context['assistant_turn'])
-            if row is not None:
-                row['probe_presentation']['visible_prompt_sha256'] = digest(rendered)
+            if row is None or history is None:
+                raise ValueError('A delivered probe decision requires its selection and prompt history')
+            row['probe_presentation'].update(visible_prompt_sha256=digest(rendered), history=history)
 
     def search_report(self, identity):
         from control import search
@@ -396,7 +397,7 @@ class Runtime:
         return dict(search_probe=deepcopy(context['search_probe']), document_searches=search.evidence(context),
             tool_list_selections=[row['probe_presentation'] for _, row in rows],
             output='\n'.join(row['content'] for row in context['history'][3:] if row['role'] == 'assistant'),
-            actor_input_tokens=sum(row['input_tokens'] for row in actor),
+            actor_decisions=len(actor), actor_input_tokens=sum(row['input_tokens'] for row in actor),
             actor_output_tokens=sum(row['output_tokens'] for row in actor),
             accounted_cost=sum(context['costs'].values()))
     def context(self, identity):

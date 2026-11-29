@@ -134,6 +134,14 @@ class ToolUtilsGraph:
             pending = getattr(self, 'pending_visible', None)
             if pending:
                 actor = self.env_object.tool_manager.centralized_actor_handle
+                if getattr(self, 'search_probe_enabled', False):
+                    from control.pairing import snapshot_hash
+                    for index, packet, prompt in zip(batch_idxs, pending, output.batch['prompts'], strict=True):
+                        identity, _, history = packet
+                        actual = prompt[-history['length']:].tolist()
+                        if (identity != self.env_object.plan_list[index]['_runtime_context'] or
+                                snapshot_hash(actual) != history['prompt_tokens']):
+                            raise ValueError('The actor received a different search probe history')
                 ray.get(actor.runtime_search_delivered.remote(pending))
                 self.pending_visible = []
 

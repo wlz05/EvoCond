@@ -965,6 +965,22 @@ class CentralizedQwenManager(QwenManager):
 
     def _runtime_prompt(self, input_data, tokenizer, mode, add_generation_prompt, identity):
         decision = ray.get(self.centralized_actor_handle.runtime_prompt_context.remote(identity))
+        return self._render_runtime_prompt(input_data, tokenizer, mode, add_generation_prompt, decision)
+
+    def search_prefix(self, observation, tokenizer, identity):
+        decision = ray.get(self.centralized_actor_handle.runtime_prompt_context.remote(identity))
+        receipt = decision['probe_presentation']
+        schemas = {row['tool_version']: row for row in decision['schemas']}
+        if list(schemas) != receipt['versions'] or set(schemas) != set(receipt['semantic_versions']):
+            raise ValueError('Prefix renderings must use the same callable tool versions')
+        actual = self._render_runtime_prompt(observation, tokenizer, 'tool_call', True, decision)
+        if receipt['versions'] == receipt['semantic_versions']:
+            return actual, actual
+        semantic = dict(decision, schemas=[schemas[key] for key in receipt['semantic_versions']])
+        default = self._render_runtime_prompt(observation, tokenizer, 'tool_call', True, semantic)
+        return actual, default
+
+    def _render_runtime_prompt(self, input_data, tokenizer, mode, add_generation_prompt, decision):
         base_names = {'search', 'search-search', 'execute_python_code', 'execute_python_code-execute_python_code',
                       'create_and_execute_mcp', 'create_and_execute_mcp-create_and_execute_mcp'}
         tools = [row for row in self.functions if row.get('name') in base_names] + decision['schemas']
@@ -1194,8 +1210,8 @@ class CentralizedToolActor:
         return self.method_runtime.search_probe(question, plan, probe, first_search)
 
     def runtime_search_delivered(self, rows):
-        for identity, rendered in rows:
-            self.method_runtime.search_delivered(identity, rendered)
+        for row in rows:
+            self.method_runtime.search_delivered(*row)
 
     def runtime_search_reports(self, identities):
         return [self.method_runtime.search_report(identity) for identity in identities]

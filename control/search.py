@@ -16,6 +16,7 @@ from control.contracts import strict_json
 from control.isolation import canonical_hash
 
 FORMAT = 'evocond_search_probe_v1'
+INTERVENTION = 'adjacent_relation_swap_one_decision_v1'
 CELLS = ('old_semantic', 'old_structural', 'new_semantic', 'new_structural', 'old_repeat')
 HEADING = 'Following are the search results given by the wiki search engine:'
 EMPTY = 'No relevant documents found'
@@ -138,6 +139,30 @@ def evidence(context):
 def repetitions(events):
     queries = [' '.join(row['query'].casefold().split()) for row in events]
     return len(queries)-len(set(queries))
+
+def adjacent(ranking):
+    # Only direct, positively supported precedence can reverse adjacent tools.
+    weights = {(edge['source'], edge['target']): edge['weight'] for row in ranking for edge in row['edges']
+               if edge['source'] == row['canonical'] and edge['mass'] > 0 and not edge['cold_start_blind']}
+    ordered = list(ranking)
+    best, margin = None, 0.0
+    for index, (left, right) in enumerate(zip(ranking, ranking[1:])):
+        a, b = left['canonical'], right['canonical']
+        gain = weights.get((b, a), 0.0) - max(0.0, weights.get((a, b), 0.0))
+        if gain > margin:
+            best, margin = index, gain
+    if best is None:
+        return ordered, []
+    pair = [row['version'] for row in ordered[best:best+2]]
+    ordered[best:best+2] = reversed(ordered[best:best+2])
+    return ordered, pair
+
+def prompt_history(blocks, semantic_prefix):
+    # Preserve the observed rollout; change only the initial list in later inputs.
+    if len(blocks) < 3 or len(blocks) % 2 != 1 or not semantic_prefix:
+        raise ValueError('Expected a search observation after the fixed prompt and plan')
+    prefix = blocks[2] if len(blocks) == 3 else semantic_prefix
+    return [*blocks[:2], prefix, *blocks[3:]]
 
 def manifest(value):
     fields = {'format', 'budget', 'endpoint', 'corpus_revision', 'index_revision', 'prefixes', 'checkpoints'}
@@ -284,6 +309,8 @@ def load_exports(spec, exports):
                 if task in rows or task not in spec['prefixes']:
                     raise ValueError('Duplicate or unexpected probe question')
                 probe = row['search_probe']
+                if probe.get('intervention') != INTERVENTION:
+                    raise ValueError('Regenerate this cell with the single-decision adjacent swap protocol')
                 if (probe['cell'] != cell or not is_hash(probe['checkpoint']) or not is_hash(probe['bank'])
                         or probe['split'] != 'validation' or probe['task'] != task
                         or probe['protocol_sha256'] != protocol
@@ -310,7 +337,65 @@ def check_repeat(by_cell):
         if (original['search_probe']['prefix_sha256'] != repeat['search_probe']['prefix_sha256']
                 or any(original[key] != repeat[key] for key in ('document_searches', 'tool_list_selections', 'output'))):
             raise ValueError('Same-prefix same-list repeat changed the search trajectory or answer')
+        for cell, row in (('old_semantic', original), ('old_repeat', repeat)):
+            check_presentations(cell, row['tool_list_selections'], row.get('actor_decisions'))
     return dict(replay_passed=True, questions=len(by_cell['old_semantic']))
+
+def check_presentations(cell, selections, decisions):
+    if (type(decisions) is not int or decisions < 1 or not isinstance(selections, list)
+            or len(selections) not in (decisions, decisions+1)):
+        raise ValueError('Each actor decision needs a delivered tool presentation')
+    default_prefix = None
+    for index, item in enumerate(selections):
+        semantic, pair = item['semantic_versions'], item['proposed_pair']
+        if (not isinstance(semantic, list) or len(set(semantic)) != len(semantic) or not isinstance(pair, list)
+                or not all(is_hash(item.get(key)) for key in ('payload_hash', 'semantic_payload_hash', 'candidate_hash'))):
+            raise ValueError('A probe presentation requires unique tools and identified payloads')
+        expected = list(semantic)
+        if pair:
+            if index or len(pair) != 2 or pair[0] not in semantic:
+                raise ValueError('Only the initial tool list can propose a pair')
+            pos = semantic.index(pair[0])
+            if semantic[pos:pos+2] != pair:
+                raise ValueError('The proposed tool versions must be adjacent in semantic order')
+            if cell.endswith('_structural'):
+                expected[pos:pos+2] = reversed(pair)
+        swapped = expected != semantic
+        if item['versions'] != expected or (item['payload_hash'] != item['semantic_payload_hash']) != swapped:
+            raise ValueError('The presented payload differs from the assigned adjacent swap')
+        history = item.get('history')
+        if index == decisions and history is None and 'visible_prompt_sha256' not in item:
+            continue
+        if (index >= decisions or not isinstance(history, dict) or not is_hash(item.get('visible_prompt_sha256'))
+                or not all(is_hash(history.get(key)) for key in ('prefix_tokens', 'semantic_prefix_tokens', 'prompt_tokens'))):
+            raise ValueError('Missing or unexpected actor prompt receipt')
+        if index == 0:
+            default_prefix = history['semantic_prefix_tokens']
+        if (history['semantic_prefix_tokens'] != default_prefix or
+                (history['prefix_tokens'] != default_prefix) != swapped):
+            raise ValueError('The model-visible prefix must return to semantic order after one decision')
+    return default_prefix
+
+def completion(events, groups, budget):
+    if not groups or not 1 <= len(events) <= budget:
+        raise ValueError('Evidence completion requires supporting facts and a bounded search trace')
+    seen, first = set(), None
+    previous_turn = -1
+    for call, event in enumerate(events, 1):
+        turn = event['turn']
+        if type(turn) is not int or turn < previous_turn:
+            raise ValueError('Search receipts must follow actor turn order')
+        previous_turn = turn
+        visible = event['visible']
+        if ((visible and not event.get('delivery_checked')) or not set(visible) <= set(event['returned'][:event['topk']])
+                or event['first_seen'] != list(dict.fromkeys(key for key in visible if key not in seen))):
+            raise ValueError('Visible evidence must come from delivered search results')
+        seen.update(visible)
+        # One reply delivers every search from the same assistant turn together.
+        delivered_turn = call == len(events) or events[call]['turn'] != turn
+        if first is None and delivered_turn and all(seen.intersection(group) for group in groups):
+            first = call
+    return first, [int(first is not None and first <= call) for call in range(1, budget+1)]
 
 def panel(spec, annotations, corpus, exports):
     spec = manifest(spec)
@@ -334,11 +419,10 @@ def panel(spec, annotations, corpus, exports):
             row = by_cell[cell][task]
             probe, events = row['search_probe'], row['document_searches']
             selections = row['tool_list_selections']
-            if not selections or not is_hash(selections[0].get('visible_prompt_sha256')):
-                raise ValueError('Initial tool presentation was never used by the actor')
+            default_prefix = check_presentations(cell, selections, row.get('actor_decisions'))
             selection = selections[0]
             controls.append((probe['prefix_sha256'], selection['semantic_payload_hash'], selection['candidate_hash'],
-                sorted(selection['versions'])))
+                selection['semantic_versions'], selection['proposed_pair'], default_prefix))
             if (not events or not events[0]['prefix'] or not events[0].get('delivery_checked') or len(events) > spec['budget']
                     or any(e['prefix'] or any(e[k] != spec[k] for k in ('corpus_revision', 'index_revision')) for e in events[1:])):
                 raise ValueError('Probe search history exceeds its frozen budget or revision')
@@ -348,26 +432,17 @@ def panel(spec, annotations, corpus, exports):
                     or first['returned'] != [hit['passage_id'] for hit in source['hits']]
                     or first['visible'] != first['returned'][:source['topk']]):
                 raise ValueError('Executed first-hop evidence differs from the study manifest')
-            if cell in ('old_semantic', 'new_semantic', 'old_repeat') and selection['payload_hash'] != selection['semantic_payload_hash']:
-                raise ValueError('Semantic control received a different payload')
-            if any(item['payload_hash'] != item['semantic_payload_hash'] for item in selections[1:]):
-                raise ValueError('The study only intervenes at the first presentation')
-            seen, curve = set(), []
-            for index in range(spec['budget']):
-                if index < len(events):
-                    event = events[index]
-                    if (not set(event['visible']) <= set(event['returned'][:event['topk']])
-                            or event['first_seen'] != list(dict.fromkeys(key for key in event['visible'] if key not in seen))):
-                        raise ValueError('Visible evidence must come from the forwarded ranked results')
-                    seen.update(event['visible'])
-                curve.append(int(all(seen.intersection(group) for group in covered[task])))
+            first_call, curve = completion(events, covered[task], spec['budget'])
             em, f1 = answer_scores(row['output'], annotations[task]['answers'])
-            scores[cell] = dict(curve=curve, em=em, f1=f1, calls=len(events), repeated=repetitions(events),
+            scores[cell] = dict(curve=curve, first_complete_call=first_call, em=em, f1=f1, calls=len(events), repeated=repetitions(events),
                 cost=row.get('accounted_cost'), payload_hash=selection['payload_hash'],
                 input_tokens=row['actor_input_tokens'], output_tokens=row['actor_output_tokens'],
-                initial_versions=selection['versions'])
+                initial_versions=selection['versions'], initial_prompt_sha256=selection['history']['prompt_tokens'])
         if any(control != controls[0] for control in controls[1:]):
             raise ValueError('A cell changed the prefix, candidate pool or pinned tool set')
+        for mode in ('semantic', 'structural'):
+            if scores['old_'+mode]['initial_prompt_sha256'] != scores['new_'+mode]['initial_prompt_sha256']:
+                raise ValueError('Both checkpoints must receive identical initial tokens for the assigned order')
         paired.append(dict(task=task, covered=all(covered[task]), scores=scores))
     eligible = [row['scores'] for row in paired if row['covered']]
     curves = {}
@@ -380,7 +455,8 @@ def panel(spec, annotations, corpus, exports):
             old_gain=interval(old, index), new_gain=interval(new, index),
             gain_change=interval([b-a for a,b in zip(old,new)], index),
             replaced=sum(a == 1 and b == 0 and s == 1 for a,b,s in zip(old,new,cells['new_semantic'])),
-            replaced_with_extra_searches=sum(a == 1 and b == 0 and s == 1 and row['new_structural']['calls'] > row['new_semantic']['calls']
+            replaced_with_extra_searches=sum(a == 1 and b == 0 and s == 1 and
+                row['new_structural']['first_complete_call'] > row['new_semantic']['first_complete_call']
                 for a,b,s,row in zip(old,new,cells['new_semantic'],eligible)),
             harmed=sum(a == -1 for a in new),
             harm_after_old_help=sum(a == 1 and b == -1 for a,b in zip(old,new)))
@@ -390,10 +466,13 @@ def panel(spec, annotations, corpus, exports):
         summary[cell] = {key: sum(row[key] for row in rows)/len(rows)
             for key in ('em', 'f1', 'calls', 'input_tokens', 'output_tokens')}
         summary[cell]['repeat_search_rate'] = sum(row['repeated'] for row in rows)/sum(row['calls'] for row in rows)
+        completed = [r[cell]['first_complete_call'] for r in eligible if r[cell]['first_complete_call'] is not None]
+        summary[cell]['evidence_completion'] = dict(covered=len(eligible), completed=len(completed),
+            incomplete=len(eligible)-len(completed), mean_calls_when_complete=sum(completed)/len(completed) if completed else None)
         summary[cell]['accounted_cost'] = None if any(row['cost'] is None for row in rows) else sum(row['cost'] for row in rows)/len(rows)
     changed = {age: sum(row['scores'][age+'_semantic']['initial_versions'] != row['scores'][age+'_structural']['initial_versions']
         for row in paired) for age in ('old', 'new')}
-    return dict(questions=len(paired), corpus_covered=len(eligible), initial_order_changed=changed,
+    return dict(intervention=INTERVENTION, questions=len(paired), corpus_covered=len(eligible), initial_order_changed=changed,
         curves=curves, summary=summary, paired=paired)
 
 # Author: Weiliang Zhu; Other main author: Yaming Lv
