@@ -660,14 +660,17 @@ class SearchEvidenceTests(unittest.TestCase):
 
     def test_presentation_rejects_persistent_history_and_nonadjacent_swaps(self):
         base, changed = 'a'*64, 'b'*64
-        first = dict(semantic_versions=list('abc'), versions=list('bac'), proposed_pair=list('ab'),
+        first = dict(turn=1, semantic_versions=list('abc'), versions=list('bac'), proposed_pair=list('ab'),
             visible_prompt_sha256=changed, candidate_hash=base, payload_hash=changed, semantic_payload_hash=base,
-            history=dict(prefix_tokens=changed, semantic_prefix_tokens=base, prompt_tokens=changed))
-        later = dict(first, versions=list('abc'), proposed_pair=[], payload_hash=base)
+            history=dict(prefix_tokens=changed, semantic_prefix_tokens=base, prompt_tokens=changed, actor_prompt_sha256=changed))
+        later = dict(first, turn=2, versions=list('abc'), proposed_pair=[], payload_hash=base)
         with self.assertRaisesRegex(ValueError, 'return to semantic'):
             search.check_presentations('new_structural', [first, later], 2)
         later['history'] = dict(first['history'], prefix_tokens=base)
         self.assertEqual(search.check_presentations('new_structural', [first, later], 2), base)
+        stale = dict(later, history=dict(later['history'], actor_prompt_sha256=base))
+        with self.assertRaisesRegex(ValueError, 'acknowledge'):
+            search.check_presentations('new_structural', [first, stale], 2)
         with self.assertRaisesRegex(ValueError, 'adjacent'):
             search.check_presentations('new_structural', [dict(first, proposed_pair=list('ac'))], 1)
         with self.assertRaisesRegex(ValueError, 'assigned'):
@@ -715,15 +718,28 @@ class SearchEvidenceTests(unittest.TestCase):
                         prefix=call == 1, returned=hits, visible=hits, first_seen=hits, delivery_checked=True,
                         corpus_revision=revision, index_revision=base))
                     order = stamp if call == 1 else base
-                    selections.append(dict(versions=list('ba' if order == changed else 'ab'), semantic_versions=list('ab'),
+                    selections.append(dict(turn=call, versions=list('ba' if order == changed else 'ab'), semantic_versions=list('ab'),
                         proposed_pair=list('ab') if call == 1 else [], candidate_hash=base, semantic_payload_hash=base,
                         payload_hash=order, visible_prompt_sha256=order,
-                        history=dict(prefix_tokens=order, semantic_prefix_tokens=base, prompt_tokens=order)))
+                        history=dict(prefix_tokens=order, semantic_prefix_tokens=base, prompt_tokens=order, actor_prompt_sha256=order)))
                 row = dict(question_sha256=base, search_probe=probe, document_searches=events, tool_list_selections=selections,
                     actor_decisions=4, actor_input_tokens=10, actor_output_tokens=4, output='<answer>yes</answer>')
                 exports[cell] = root/(cell+'.jsonl')
                 exports[cell].write_text(json.dumps(row)+'\n', encoding='utf-8')
             result = search.panel(spec, {base: dict(facts=[[key] for key in keys], answers=['yes'])}, corpus, exports)
+            for key, value in (('index_revision', changed), ('turn', 2), ('prefix', False)):
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'frozen prefix'):
+                    search.check_searches(spec, base, [dict(events[0], **{key: value})], 1)
+            final = dict(events[1], returned=[keys[1]], visible=[], first_seen=[], delivery_checked=False)
+            search.check_searches(spec, base, [events[0], final], 1)
+            self.assertIsNone(search.completion([events[0], final], [[keys[1]]], 4)[0])
+            with self.assertRaisesRegex(ValueError, 'actor turn'):
+                search.check_searches(spec, base, [events[0], dict(final, delivery_checked=True)], 1)
+            with self.assertRaisesRegex(ValueError, 'budget'):
+                search.check_searches(dict(spec, budget=1), base, [events[0], final], 1)
+            first['hits'][0]['reference'] = search.render(documents[1])
+            with self.assertRaisesRegex(ValueError, 'passage text'):
+                search.coverage(corpus, revision, {base: [keys]}, spec['prefixes'])
         scores = result['paired'][0]['scores']
         self.assertIsNone(scores['old_semantic']['first_complete_call'])
         self.assertEqual(scores['new_structural']['first_complete_call'], 3)
@@ -750,6 +766,17 @@ class SearchEvidenceTests(unittest.TestCase):
         self.assertEqual(second['visible'], keys[:2])
         self.assertEqual(second['first_seen'], [keys[0]])
         self.assertEqual(last['visible'], [])
+
+    def test_probe_counts_passages_inside_a_corrected_tool_reply(self):
+        rev = 'a'*64
+        body, receipt = search.response('bridge', 1, dict(result=[[dict(document=dict(contents='Title\nBody'))]],
+            corpus_revision=rev, index_revision=rev))
+        state = dict(assistant_turn=2, search_probe=dict(corpus_revision=rev, index_revision=rev))
+        search.observe(state, receipt)
+        with self.assertRaisesRegex(ValueError, 'missing'):
+            search.delivered(state, receipt['hits'][0]['reference'])
+        search.delivered(state, json.dumps(dict(tool_response=body, binding_correction={})))
+        self.assertEqual(search.evidence(state)[0]['first_seen'], [receipt['hits'][0]['passage_id']])
 
     def test_answer_only_counts_the_actor_final_answer(self):
         self.assertEqual(search.answer_scores('No answer', ['yes']), (0, 0.))

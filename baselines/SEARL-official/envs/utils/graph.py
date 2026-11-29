@@ -136,12 +136,17 @@ class ToolUtilsGraph:
                 actor = self.env_object.tool_manager.centralized_actor_handle
                 if getattr(self, 'search_probe_enabled', False):
                     from control.pairing import snapshot_hash
-                    for index, packet, prompt in zip(batch_idxs, pending, output.batch['prompts'], strict=True):
+                    prompts = output.batch['prompts']
+                    masks = output.batch['attention_mask'][:, :prompts.shape[-1]]
+                    receipts = output.non_tensor_batch['search_prompt_sha256']
+                    for index, packet, prompt, mask, receipt in zip(batch_idxs, pending, prompts, masks, receipts, strict=True):
                         identity, _, history = packet
-                        actual = prompt[-history['length']:].tolist()
+                        actual = prompt[mask.bool()].tolist()
                         if (identity != self.env_object.plan_list[index]['_runtime_context'] or
-                                snapshot_hash(actual) != history['prompt_tokens']):
+                                len(actual) != history['length'] or snapshot_hash(actual) != receipt or
+                                receipt != history['prompt_tokens']):
                             raise ValueError('The actor received a different search probe history')
+                        history['actor_prompt_sha256'] = receipt
                 ray.get(actor.runtime_search_delivered.remote(pending))
                 self.pending_visible = []
 

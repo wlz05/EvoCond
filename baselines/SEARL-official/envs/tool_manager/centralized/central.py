@@ -2608,12 +2608,17 @@ class CentralizedToolActor:
         else:
             result = f"# Unknown or unadmitted isolated tool: {name}"
         observed_name = args.get('name', name) if name.startswith('create_and_execute_mcp') else name
-        call = runtime.observe(identity, observed_name, result, success=success, version=version,
-            arguments=receipt.get('resolved_arguments', resolved) if receipt else resolved,
-            execution_result=receipt.get('execution_result', receipt.get('result', result)) if receipt else result,
-            bindings=receipt.get('input_bindings', bindings) if receipt else bindings,
-            executed=not check['blocked'], recovery_name=name, recovery_arguments=resolved,
-            binding_audit=binding_audit, document_search=document_search)
+        try:
+            call = runtime.observe(identity, observed_name, result, success=success, version=version,
+                arguments=receipt.get('resolved_arguments', resolved) if receipt else resolved,
+                execution_result=receipt.get('execution_result', receipt.get('result', result)) if receipt else result,
+                bindings=receipt.get('input_bindings', bindings) if receipt else bindings,
+                executed=not check['blocked'], recovery_name=name, recovery_arguments=resolved,
+                binding_audit=binding_audit, document_search=document_search)
+        except (ValueError, KeyError, TypeError) as error:
+            if document_search is not None and context.get('search_probe'):
+                raise SandboxInfrastructureError('Executed search could not be recorded against the probe budget') from error
+            raise
         if receipt is not None:
             result = json.dumps({**receipt, 'call_id': call['call_id'], 'execution_result': call['result'],
                                  'result_referenceable': call['result_available']}, ensure_ascii=False, allow_nan=False)

@@ -16,7 +16,7 @@ from control.contracts import strict_json
 from control.isolation import canonical_hash
 
 FORMAT = 'evocond_search_probe_v1'
-INTERVENTION = 'adjacent_relation_swap_one_decision_v1'
+INTERVENTION = 'adjacent_relation_swap_one_decision_v2'
 CELLS = ('old_semantic', 'old_structural', 'new_semantic', 'new_structural', 'old_repeat')
 HEADING = 'Following are the search results given by the wiki search engine:'
 EMPTY = 'No relevant documents found'
@@ -120,11 +120,22 @@ def delivered(context, rendered):
     for row in records:
         if row['turn'] != context['assistant_turn'] or row.get('delivery_checked'):
             continue
-        for hit in row['hits'][:row['topk']]:
-            index = rendered.find(hit['reference'], cursor)
-            if index < 0:
-                continue
-            cursor = index+len(hit['reference'])
+        hits = row['hits'][:row['topk']]
+        if 'search_probe' in context:
+            # Strict replay delivers whole tool replies, including binding corrections.
+            body = prefix_text(row)
+            wrapped = '"tool_response": '+json.dumps(body, ensure_ascii=False)
+            matches = [(pos, len(text)) for text in (body, wrapped) if (pos := rendered.find(text, cursor)) >= 0]
+            if not matches:
+                raise ValueError('Search reply is missing from the delivered probe observation')
+            position, length = min(matches)
+            cursor = position+length
+        for hit in hits:
+            if 'search_probe' not in context:
+                index = rendered.find(hit['reference'], cursor)
+                if index < 0:
+                    continue
+                cursor = index+len(hit['reference'])
             key = hit['passage_id']
             row['visible'].append(key)
             if key not in seen:
@@ -210,17 +221,27 @@ def prefix_text(record):
     hits = record['hits'][:record['topk']]
     return HEADING+''.join(hit['reference'] for hit in hits) if hits else EMPTY
 
-def coverage(path, expected, facts):
+def coverage(path, expected, facts, prefixes=None):
     remaining = {key for rows in facts.values() for group in rows for key in group}
+    references = {}
+    for prefix in (prefixes or {}).values():
+        for hit in prefix['search']['hits']:
+            if references.setdefault(hit['passage_id'], hit['reference']) != hit['reference']:
+                raise ValueError('Conflicting first-hop text for the same passage')
     hasher = sha256()
     with Path(path).open('rb') as stream:
         for line in stream:
             hasher.update(line)
-            if remaining and line.strip():
-                row = json.loads(line)
-                remaining.discard(digest(row['contents']))
+            if (remaining or references) and line.strip():
+                text = json.loads(line)['contents']
+                key = digest(text)
+                remaining.discard(key)
+                if key in references and references.pop(key) != render(text):
+                    raise ValueError('First-hop passage text differs from the pinned corpus')
     if hasher.hexdigest() != expected:
         raise ValueError('Coverage corpus differs from the frozen retrieval corpus')
+    if references:
+        raise ValueError('First-hop passages are missing from the pinned corpus')
     return {task: [sorted(set(group)-remaining) for group in rows] for task, rows in facts.items()}
 
 def hotpot(spec, dataset, corpus):
@@ -314,10 +335,11 @@ def load_exports(spec, exports):
                 if (probe['cell'] != cell or not is_hash(probe['checkpoint']) or not is_hash(probe['bank'])
                         or probe['split'] != 'validation' or probe['task'] != task
                         or probe['protocol_sha256'] != protocol
-                        or not all(is_hash(probe.get(k)) for k in ('source_sha256', 'environment_sha256'))
-                        or probe['budget'] != spec['budget'] or any(probe[k] != spec[k]
+                        or not all(is_hash(probe.get(k)) for k in ('source_sha256', 'environment_sha256', 'prefix_sha256'))
+                        or type(probe['budget']) is not int or probe['budget'] != spec['budget'] or any(probe[k] != spec[k]
                             for k in ('corpus_revision', 'index_revision'))):
                     raise ValueError('Search study receipt differs from its cell protocol')
+                check_searches(spec, task, row['document_searches'], row['actor_decisions'])
                 deployments.add((probe['source_sha256'], probe['environment_sha256']))
                 banks.add(probe['bank'])
                 actors.setdefault(cell.split('_')[0], set()).add(probe['checkpoint'])
@@ -348,7 +370,8 @@ def check_presentations(cell, selections, decisions):
     default_prefix = None
     for index, item in enumerate(selections):
         semantic, pair = item['semantic_versions'], item['proposed_pair']
-        if (not isinstance(semantic, list) or len(set(semantic)) != len(semantic) or not isinstance(pair, list)
+        if (type(item.get('turn')) is not int or item['turn'] != index+1
+                or not isinstance(semantic, list) or len(set(semantic)) != len(semantic) or not isinstance(pair, list)
                 or not all(is_hash(item.get(key)) for key in ('payload_hash', 'semantic_payload_hash', 'candidate_hash'))):
             raise ValueError('A probe presentation requires unique tools and identified payloads')
         expected = list(semantic)
@@ -371,10 +394,32 @@ def check_presentations(cell, selections, decisions):
             raise ValueError('Missing or unexpected actor prompt receipt')
         if index == 0:
             default_prefix = history['semantic_prefix_tokens']
+        if history.get('actor_prompt_sha256') != history['prompt_tokens']:
+            raise ValueError('The inference engine did not acknowledge the recorded actor prompt')
         if (history['semantic_prefix_tokens'] != default_prefix or
                 (history['prefix_tokens'] != default_prefix) != swapped):
             raise ValueError('The model-visible prefix must return to semantic order after one decision')
     return default_prefix
+
+def check_searches(spec, task, events, decisions):
+    if (type(decisions) is not int or decisions < 1 or not isinstance(events, list)
+            or not 1 <= len(events) <= spec['budget']):
+        raise ValueError('Probe search trace exceeds its frozen budget or lacks the first hop')
+    first = spec['prefixes'][task]['search']
+    returned = [hit['passage_id'] for hit in first['hits']]
+    previous = 1
+    for index, event in enumerate(events):
+        turn = event['turn']
+        if (type(turn) is not int or not previous <= turn <= decisions+1
+                or (turn == 1) != (index == 0) or event['prefix'] is not (index == 0)
+                or event.get('delivery_checked', False) is not (turn <= decisions)
+                or any(event.get(key) != spec[key] for key in ('corpus_revision', 'index_revision'))):
+            raise ValueError('Search receipt differs from the frozen prefix, actor turn or retrieval snapshot')
+        previous = turn
+    event = events[0]
+    if (event['query'] != first['query'] or type(event['topk']) is not int or event['topk'] != first['topk']
+            or event['returned'] != returned or event['visible'] != returned[:first['topk']]):
+        raise ValueError('Executed first-hop evidence differs from the study manifest')
 
 def completion(events, groups, budget):
     if not groups or not 1 <= len(events) <= budget:
@@ -387,7 +432,11 @@ def completion(events, groups, budget):
             raise ValueError('Search receipts must follow actor turn order')
         previous_turn = turn
         visible = event['visible']
-        if ((visible and not event.get('delivery_checked')) or not set(visible) <= set(event['returned'][:event['topk']])
+        if (type(event['topk']) is not int or not 1 <= event['topk'] <= 10
+                or not isinstance(event['returned'], list) or not isinstance(visible, list)):
+            raise ValueError('Search evidence requires ranked return and visibility lists')
+        ranked = iter(event['returned'][:event['topk']])
+        if ((visible and not event.get('delivery_checked')) or not all(key in ranked for key in visible)
                 or event['first_seen'] != list(dict.fromkeys(key for key in visible if key not in seen))):
             raise ValueError('Visible evidence must come from delivered search results')
         seen.update(visible)
@@ -410,7 +459,7 @@ def panel(spec, annotations, corpus, exports):
                 or not isinstance(answers, list) or not answers or any(not isinstance(a, str) or not normalize(a) for a in answers)):
             raise ValueError('Annotations require passage aliases per supporting fact and nonempty answers')
         facts[task] = groups
-    covered = coverage(corpus, spec['corpus_revision'], facts)
+    covered = coverage(corpus, spec['corpus_revision'], facts, spec['prefixes'])
     paired = []
     for task in facts:
         scores = {}
@@ -423,15 +472,6 @@ def panel(spec, annotations, corpus, exports):
             selection = selections[0]
             controls.append((probe['prefix_sha256'], selection['semantic_payload_hash'], selection['candidate_hash'],
                 selection['semantic_versions'], selection['proposed_pair'], default_prefix))
-            if (not events or not events[0]['prefix'] or not events[0].get('delivery_checked') or len(events) > spec['budget']
-                    or any(e['prefix'] or any(e[k] != spec[k] for k in ('corpus_revision', 'index_revision')) for e in events[1:])):
-                raise ValueError('Probe search history exceeds its frozen budget or revision')
-            first = events[0]
-            source = spec['prefixes'][task]['search']
-            if (first['query'] != source['query'] or first['topk'] != source['topk']
-                    or first['returned'] != [hit['passage_id'] for hit in source['hits']]
-                    or first['visible'] != first['returned'][:source['topk']]):
-                raise ValueError('Executed first-hop evidence differs from the study manifest')
             first_call, curve = completion(events, covered[task], spec['budget'])
             em, f1 = answer_scores(row['output'], annotations[task]['answers'])
             scores[cell] = dict(curve=curve, first_complete_call=first_call, em=em, f1=f1, calls=len(events), repeated=repetitions(events),

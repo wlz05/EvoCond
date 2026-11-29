@@ -297,6 +297,16 @@ class vLLMRollout(BaseRollout):
                     lora_request=lora_requests,
                     use_tqdm=False,
                 )
+                if prompts.meta_info.get('search_probe'):
+                    from control.pairing import snapshot_hash
+                    # Bind each generated answer to the prompt acknowledged by vLLM.
+                    receipts = []
+                    for request, output in zip(vllm_inputs, outputs, strict=True):
+                        if (output.prompt_token_ids is None or list(output.prompt_token_ids) != request['prompt_token_ids']
+                                or len(output.outputs) != 1):
+                            raise RuntimeError('Search probe response does not match its submitted prompt')
+                        receipts.append(snapshot_hash(request['prompt_token_ids']))
+                    non_tensor_batch['search_prompt_sha256'] = np.asarray(receipts, dtype=object)
 
             # TODO(sgm): disable logprob when recompute_log_prob is enable
             # if n = 1: (bs, response_length) ; if n > 1: (bs * n, response_length)

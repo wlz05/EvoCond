@@ -76,6 +76,9 @@ def append_observations(su, infos, dones, names, scores, indices):
     width = max(map(len, sequences)) if strict else max(max(map(len, sequences)), su.config_prompt_length)
     ids = torch.tensor([[su.pad_token_id]*(width-len(seq))+seq for seq in sequences], dtype=torch.int64)
     attention = ids != su.pad_token_id
+    if probe:
+        lengths = torch.tensor([len(seq) for seq in sequences])
+        attention = torch.arange(width)[None, :] >= (width-lengths[:, None])
     positions = torch.clip(torch.cumsum(attention, dim=-1)-1, min=0)*attention
     batch = TensorDict({'input_ids': ids[:, -limit:], 'position_ids': positions[:, -limit:],
                         'attention_mask': attention[:, -limit:]}, batch_size=len(sequences))
@@ -92,7 +95,7 @@ def prime_search(su, prompts, spec):
     from control.runtime import task_identity
     if not su.is_validate or not su.strict_runtime or su.max_turns < 2:
         raise ValueError('A fixed search prefix needs a strict validation rollout with a continuation turn')
-    su.meta_info.update(validate=True, sample_tool_turns=False)
+    su.meta_info.update(validate=True, sample_tool_turns=False, search_probe=True)
     su.rollout_num = 1
     su.search_probe_enabled = True
     su.batch_size = len(prompts)
