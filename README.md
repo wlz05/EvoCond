@@ -637,6 +637,24 @@ Structural memory fatigue is a decline in the incremental terminal utility of st
 
 The distinction matters during actor learning: successful execution with memory includes both actor capability and memory contribution. Actor progress can raise absolute success while memory's additional contribution declines. EvoCond learns adoption relative to semantic retrieval on the current actor and inventory, while relation feedback retains observational support. Structural guidance can therefore lose influence without deleting a capability needed by another task.
 
+#### Fixed-Prefix Search and Adoption
+
+An actor can learn to reach the same evidence without a previously useful ordering hint. The fixed-prefix search experiment tests this by crossing two checkpoints with semantic order and one supported adjacent swap, holding the relation bank, first search, candidate set, and call budget fixed. The swap is shown at the first decision. The next decision receives the semantic order again. Use the old semantic repeat to verify the replay before comparing checkpoints.
+
+For each question covered by the corpus, let $T$ be the first call at which the actor sees all annotated supporting facts. Set $T=B+1$ when the actor never sees them within budget $B$. Then $T_{\mathrm{semantic}}-T_{\mathrm{swap}}$ equals the sum of the paired evidence-completion differences across budgets $1$ through $B$. The report splits this gain into rescues, displacements, accelerations, and delays. Among questions helped by the swap at the old checkpoint, it also counts where both new branches complete and the new semantic branch reaches evidence at least as early as the old guided branch while the swap adds no timing gain. Answer EM/F1 and actual search counts are reported separately.
+
+Use [fatigue.py](fatigue.py) to prepare separate calibration and evaluation manifests. Run both new-checkpoint branches on calibration questions and all four branches plus `old_repeat` on evaluation questions. Generate passage aliases offline with `--hotpot` and `--corpus`.
+
+```bash
+python fatigue.py --search-panel probes/calibration.json --annotations probes/calibrationfacts.json \
+  --corpus assets/wiki.jsonl --new-semantic probes/semantic.jsonl \
+  --new-structural probes/structural.jsonl --calibrate-search --output probes/adoption.json
+```
+
+Adopt the swap for the declared checkpoint, bank, and budget when the one-sided exact sign test over non-tied calibration questions meets $p\leq 0.05$, the mean capped call gain is positive, and no calibration question loses complete evidence at budget $B$. Use one prespecified budget and independent calibration units. The default is semantic order.
+
+Pass `--search-adoption probes/adoption.json` when scoring the disjoint four-cell panel to report the calibrated policy from its already executed branches. To execute that policy with [experiment.py](experiment.py), supply the evaluation manifest with `--search-probe` and select the policy with `--search-adoption`. The launcher checks the checkpoint, bank, budget, retrieval snapshots, source, and execution environment before applying the decision. The actor receives the selected ordering through the existing search probe. Supporting facts are used by the offline scorer.
+
 #### Training Trace
 
 `phases/phaseN.json` now records `memory_sizes.read_snapshot`, `memory_sizes.pending_publication`, and `memory_value`. Inventory counts refer to distinct capabilities, versions, relations, and retained edge events. `memory_value` compares semantic presentation with a prespecified uniform distribution over distinct nonsemantic actual payload classes at the randomized point. Identical payloads count once. With logging probability `p`, the contrast weight is `(target_probability - semantic_probability) / p`; a fixed reward midpoint centers the estimate. This known-propensity IPS diagnostic requires no fitted reward model. The adoption learner retains its cross-fitted DR objective.

@@ -18,6 +18,9 @@ from control.isolation import canonical_hash
 FORMAT = 'evocond_search_probe_v1'
 INTERVENTION = 'adjacent_relation_swap_one_decision_v2'
 CELLS = ('old_semantic', 'old_structural', 'new_semantic', 'new_structural', 'old_repeat')
+ADOPTION = 'evocond_search_adoption_v1'
+ADOPTION_SCOPE = ('checkpoint', 'bank', 'source_sha256', 'environment_sha256', 'corpus_revision', 'index_revision', 'budget')
+NEW_CELLS = ('new_semantic', 'new_structural')
 HEADING = 'Following are the search results given by the wiki search engine:'
 EMPTY = 'No relevant documents found'
 MAX_BYTES = 1048576
@@ -446,12 +449,13 @@ def completion(events, groups, budget):
             first = call
     return first, [int(first is not None and first <= call) for call in range(1, budget+1)]
 
-def panel(spec, annotations, corpus, exports):
+def matched(spec, annotations, corpus, exports):
     spec = manifest(spec)
-    if set(annotations) != set(spec['prefixes']) or set(exports) != set(CELLS):
-        raise ValueError('Require all annotated questions and four cells plus the repeat control')
+    if set(annotations) != set(spec['prefixes']):
+        raise ValueError('Require annotations for every probe question')
     by_cell = load_exports(spec, exports)
-    check_repeat(by_cell)
+    if 'old_repeat' in by_cell:
+        check_repeat(by_cell)
     facts = {}
     for task, row in annotations.items():
         groups, answers = row.get('facts'), row.get('answers')
@@ -461,10 +465,10 @@ def panel(spec, annotations, corpus, exports):
         facts[task] = groups
     covered = coverage(corpus, spec['corpus_revision'], facts, spec['prefixes'])
     paired = []
-    for task in facts:
+    for task in sorted(facts):
         scores = {}
         controls = []
-        for cell in CELLS:
+        for cell in by_cell:
             row = by_cell[cell][task]
             probe, events = row['search_probe'], row['document_searches']
             selections = row['tool_list_selections']
@@ -480,11 +484,97 @@ def panel(spec, annotations, corpus, exports):
                 initial_versions=selection['versions'], initial_prompt_sha256=selection['history']['prompt_tokens'])
         if any(control != controls[0] for control in controls[1:]):
             raise ValueError('A cell changed the prefix, candidate pool or pinned tool set')
-        for mode in ('semantic', 'structural'):
-            if scores['old_'+mode]['initial_prompt_sha256'] != scores['new_'+mode]['initial_prompt_sha256']:
-                raise ValueError('Both checkpoints must receive identical initial tokens for the assigned order')
+        for age in ('old', 'new'):
+            if age+'_semantic' not in scores:
+                continue
+            semantic, structural = scores[age+'_semantic'], scores[age+'_structural']
+            changed = semantic['initial_versions'] != structural['initial_versions']
+            same_input = semantic['initial_prompt_sha256'] == structural['initial_prompt_sha256']
+            if changed == same_input:
+                raise ValueError('The observed initial prompts disagree with the tool-order assignment')
+        if 'old_semantic' in scores:
+            for mode in ('semantic', 'structural'):
+                if scores['old_'+mode]['initial_prompt_sha256'] != scores['new_'+mode]['initial_prompt_sha256']:
+                    raise ValueError('Both checkpoints must receive identical initial tokens for the assigned order')
         paired.append(dict(task=task, covered=all(covered[task]), scores=scores))
+    probe = next(iter(by_cell['new_semantic'].values()))['search_probe']
+    return paired, {key: probe[key] for key in ADOPTION_SCOPE}
+
+def transition(semantic, structural, budget):
+    # Censor incomplete evidence one call beyond the common budget.
+    gain = (semantic if semantic is not None else budget+1)-(structural if structural is not None else budget+1)
+    if semantic is None:
+        return ('rescue' if structural is not None else 'both_incomplete'), gain
+    if structural is None:
+        return 'displacement', gain
+    return ('acceleration' if gain > 0 else 'delay' if gain < 0 else 'same_completion'), gain
+
+def adoption_statistics(pairs, budget):
+    outcomes = [transition(*times, budget) for times in pairs.values() if times is not None]
+    wins = sum(gain > 0 for _, gain in outcomes)
+    losses = sum(gain < 0 for _, gain in outcomes)
+    gain = sum(value for _, value in outcomes)
+    displacements = sum(kind == 'displacement' for kind, _ in outcomes)
+    # Exact one-sided sign test conditional on the number of non-ties.
+    non_ties = wins+losses
+    mass = tail = 1
+    for count in range(non_ties, wins, -1):
+        mass = mass*count//(non_ties-count+1)
+        tail += mass
+    probability = tail/(1 << non_ties)
+    approved = probability <= .05 and gain > 0 and displacements == 0
+    return dict(covered=len(outcomes), wins=wins, losses=losses, displacements=displacements, sign_p=probability,
+        mean_capped_call_gain=gain/len(outcomes) if outcomes else None,
+        selected_cell='new_structural' if approved else 'new_semantic')
+
+def calibrate(spec, annotations, corpus, exports):
+    if set(exports) != set(NEW_CELLS):
+        raise ValueError('Adoption calibration requires both new-checkpoint branches')
+    paired, scope = matched(spec, annotations, corpus, exports)
+    for row in paired:
+        semantic, structural = (row['scores'][cell] for cell in NEW_CELLS)
+        if (semantic['initial_prompt_sha256'] == structural['initial_prompt_sha256']
+                and semantic['first_complete_call'] != structural['first_complete_call']):
+            raise ValueError('Identical inputs produced different evidence times during calibration')
+    pairs = {row['task']: [row['scores'][key]['first_complete_call'] for key in NEW_CELLS]
+        if row['covered'] else None for row in paired}
+    return dict(format=ADOPTION, intervention=INTERVENTION, scope=scope, protocol_sha256=canonical_hash(spec),
+        pairs=pairs, statistics=adoption_statistics(pairs, spec['budget']))
+
+def adopt(receipt, tasks, scope):
+    if (not isinstance(receipt, dict) or receipt.get('format') != ADOPTION or receipt.get('intervention') != INTERVENTION
+            or not is_hash(receipt.get('protocol_sha256'))):
+        raise ValueError('Invalid search adoption calibration')
+    basis, pairs = receipt.get('scope'), receipt.get('pairs')
+    if (not isinstance(basis, dict) or set(basis) != set(ADOPTION_SCOPE) or type(basis.get('budget')) is not int
+            or not 1 <= basis['budget'] <= 32 or any(not is_hash(basis[key]) for key in ADOPTION_SCOPE if key != 'budget')
+            or any(basis.get(key) != value for key, value in scope.items())):
+        raise ValueError('Search adoption calibration belongs to a different checkpoint or execution basis')
+    if not isinstance(pairs, dict) or not pairs or any(not is_hash(key) for key in pairs):
+        raise ValueError('Search adoption requires identified calibration questions')
+    if set(tasks).intersection(pairs):
+        raise ValueError('Search adoption and evaluation questions must be disjoint')
+    budget = basis['budget']
+    if any(times is not None and (not isinstance(times, list) or len(times) != 2
+            or any(value is not None and (type(value) is not int or not 1 <= value <= budget) for value in times))
+            for times in pairs.values()):
+        raise ValueError('Invalid paired calibration completion times')
+    statistics = adoption_statistics(pairs, budget)
+    if statistics != receipt.get('statistics'):
+        raise ValueError('Search adoption decision does not match its calibration pairs')
+    return statistics['selected_cell']
+
+def panel(spec, annotations, corpus, exports, adoption=None):
+    if set(exports) != set(CELLS):
+        raise ValueError('Require four search cells plus the repeat control')
+    paired, scope = matched(spec, annotations, corpus, exports)
+    selected = adopt(adoption, spec['prefixes'], scope) if adoption is not None else None
     eligible = [row['scores'] for row in paired if row['covered']]
+    for scores in eligible:
+        for age in ('old', 'new'):
+            times = [scores[age+'_'+mode]['first_complete_call'] for mode in ('semantic', 'structural')]
+            kind, gain = transition(*times, spec['budget'])
+            scores[age+'_structural'].update(evidence_transition=kind, capped_call_gain=gain)
     curves = {}
     for index in range(spec['budget']):
         cells = {cell: [row[cell]['curve'][index] for row in eligible] for cell in CELLS}
@@ -512,8 +602,33 @@ def panel(spec, annotations, corpus, exports):
         summary[cell]['accounted_cost'] = None if any(row['cost'] is None for row in rows) else sum(row['cost'] for row in rows)/len(rows)
     changed = {age: sum(row['scores'][age+'_semantic']['initial_versions'] != row['scores'][age+'_structural']['initial_versions']
         for row in paired) for age in ('old', 'new')}
-    return dict(intervention=INTERVENTION, questions=len(paired), corpus_covered=len(eligible), initial_order_changed=changed,
-        curves=curves, summary=summary, paired=paired)
+    effects = {}
+    for age in ('old', 'new'):
+        effects[age] = dict(transitions=dict(Counter(row[age+'_structural']['evidence_transition'] for row in eligible)),
+            capped_call_gain=interval([row[age+'_structural']['capped_call_gain'] for row in eligible], 0) if eligible else None)
+    transfer = Counter()
+    for scores in eligible:
+        if scores['old_structural']['capped_call_gain'] <= 0:
+            continue
+        current = scores['new_structural']
+        old_time = scores['old_structural']['first_complete_call']
+        semantic_time = scores['new_semantic']['first_complete_call']
+        kind = current['evidence_transition']
+        transfer[kind] += 1
+        if kind in ('same_completion', 'delay') and semantic_time <= old_time:
+            transfer['replaced'] += 1
+    changes = [row['new_structural']['capped_call_gain']-row['old_structural']['capped_call_gain'] for row in eligible]
+    result = dict(intervention=INTERVENTION, questions=len(paired), corpus_covered=len(eligible), initial_order_changed=changed,
+        curves=curves, summary=summary, paired=paired, timing_effects=effects,
+        timing_effect_change=interval(changes, 0) if changes else None, transitions_after_old_gain=dict(transfer))
+    if selected:
+        # Both possible actions were executed on every evaluation question.
+        default_counts = summary['new_semantic']['evidence_completion']
+        unchanged = dict(transitions=dict(same_completion=default_counts['completed'],
+            both_incomplete=default_counts['incomplete']), capped_call_gain=dict(mean=0., interval=[0., 0.]) if eligible else None)
+        result['calibrated_policy'] = dict(selected_cell=selected, calibration_sha256=canonical_hash(adoption),
+            summary=summary[selected], timing_effects=effects['new'] if selected == 'new_structural' else unchanged)
+    return result
 
 # Author: Weiliang Zhu; Other main author: Yaming Lv
 # Email: wlzchina05@gmail.com

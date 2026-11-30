@@ -688,6 +688,37 @@ class SearchEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'delivered'):
             search.completion(events, [['a'], ['b']], 6)
 
+    def test_timing_gain_equals_sum_of_budgetwise_completion_gains(self):
+        budget = 4
+        for semantic, structural, kind in ((None, 2, 'rescue'), (2, None, 'displacement'),
+                (4, 3, 'acceleration'), (2, 4, 'delay'), (None, None, 'both_incomplete'),
+                (2, 2, 'same_completion')):
+            with self.subTest(semantic=semantic, structural=structural):
+                area = sum(int(structural is not None and structural <= cutoff) -
+                    int(semantic is not None and semantic <= cutoff) for cutoff in range(1, budget+1))
+                self.assertEqual(search.transition(semantic, structural, budget), (kind, area))
+
+    def test_calibration_requires_paired_benefit_and_disjoint_scope(self):
+        scope = {key: 'a'*64 for key in search.ADOPTION_SCOPE}
+        scope['budget'] = 4
+        pairs = {search.digest(str(i)): [3, 2] for i in range(5)}
+        stats = search.adoption_statistics(pairs, 4)
+        self.assertEqual(stats['sign_p'], 1/32)
+        self.assertEqual(stats['selected_cell'], 'new_structural')
+        self.assertEqual(search.adoption_statistics({}, 4)['selected_cell'], 'new_semantic')
+        losses = dict(pairs, **{search.digest('loss'): [2, None]})
+        self.assertEqual(search.adoption_statistics(losses, 4)['selected_cell'], 'new_semantic')
+        receipt = dict(format=search.ADOPTION, intervention=search.INTERVENTION, scope=scope, protocol_sha256='b'*64,
+            pairs=pairs, statistics=stats)
+        tasks = {search.digest('heldout')}
+        self.assertEqual(search.adopt(receipt, tasks, scope), 'new_structural')
+        with self.assertRaisesRegex(ValueError, 'disjoint'):
+            search.adopt(receipt, pairs, scope)
+        with self.assertRaisesRegex(ValueError, 'execution basis'):
+            search.adopt(receipt, tasks, dict(scope, budget=3))
+        with self.assertRaisesRegex(ValueError, 'does not match'):
+            search.adopt(dict(receipt, statistics=dict(stats, selected_cell='new_semantic')), tasks, scope)
+
     def test_four_cell_panel_measures_delay_before_completion(self):
         base, changed = 'a'*64, 'b'*64
         documents = ['Page A\nFirst hop', 'Page B\nSecond hop']
@@ -726,7 +757,13 @@ class SearchEvidenceTests(unittest.TestCase):
                     actor_decisions=4, actor_input_tokens=10, actor_output_tokens=4, output='<answer>yes</answer>')
                 exports[cell] = root/(cell+'.jsonl')
                 exports[cell].write_text(json.dumps(row)+'\n', encoding='utf-8')
-            result = search.panel(spec, {base: dict(facts=[[key] for key in keys], answers=['yes'])}, corpus, exports)
+            annotations = {base: dict(facts=[[key] for key in keys], answers=['yes'])}
+            result = search.panel(spec, annotations, corpus, exports)
+            calibration = search.calibrate(spec, annotations, corpus, {cell: exports[cell] for cell in search.NEW_CELLS})
+            self.assertEqual(calibration['pairs'], {base: [2, 3]})
+            self.assertEqual(calibration['statistics']['selected_cell'], 'new_semantic')
+            with self.assertRaisesRegex(ValueError, 'disjoint'):
+                search.panel(spec, annotations, corpus, exports, adoption=calibration)
             for key, value in (('index_revision', changed), ('turn', 2), ('prefix', False)):
                 with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'frozen prefix'):
                     search.check_searches(spec, base, [dict(events[0], **{key: value})], 1)
@@ -746,6 +783,9 @@ class SearchEvidenceTests(unittest.TestCase):
         self.assertEqual(scores['new_semantic']['first_complete_call'], 2)
         self.assertEqual(scores['new_semantic']['calls'], scores['new_structural']['calls'])
         self.assertEqual(result['curves'][3]['replaced_with_extra_searches'], 1)
+        self.assertEqual(result['timing_effects']['old']['transitions'], {'rescue': 1})
+        self.assertEqual(result['timing_effects']['new']['transitions'], {'delay': 1})
+        self.assertEqual(result['transitions_after_old_gain'], {'delay': 1, 'replaced': 1})
         self.assertEqual(result['summary']['old_semantic']['evidence_completion']['incomplete'], 1)
 
     def test_only_delivered_passages_can_be_first_seen(self):

@@ -22,6 +22,8 @@ def main():
         help='Fetch fixed first hops from a JSON manifest with plan, query and optional topk per question hash')
     inputs.add_argument('--search-panel', type=Path, help='Prepared manifest for replay, annotation or paired scoring')
     parser.add_argument('--check-repeat', action='store_true', help='Compare the two old semantic runs before launching other cells')
+    parser.add_argument('--calibrate-search', action='store_true', help='Fit a search adoption decision on two new-checkpoint branches')
+    parser.add_argument('--search-adoption', type=Path, help='Score a saved adoption decision on disjoint questions')
     parser.add_argument('--hotpot', type=Path, help='Original HotpotQA JSON with supporting facts')
     parser.add_argument('--annotations', type=Path, help='Offline passage aliases and answers per question hash')
     parser.add_argument('--corpus', type=Path, help='Pinned retrieval corpus JSONL')
@@ -30,6 +32,11 @@ def main():
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
     exports = {cell: getattr(args, cell) for cell in search.CELLS if getattr(args, cell) is not None}
+    if (args.calibrate_search or args.search_adoption) and (not args.search_panel or not args.annotations or
+            args.check_repeat or bool(args.calibrate_search and args.search_adoption)):
+        parser.error('Choose calibration or held-out adoption scoring with --search-panel and --annotations')
+    if args.calibrate_search and not args.output:
+        parser.error('Search calibration requires --output for the adoption receipt')
     if args.check_repeat:
         if not args.search_panel or set(exports) != {'old_semantic', 'old_repeat'} or args.corpus or args.hotpot or args.annotations:
             parser.error('Replay needs --search-panel, --old-semantic and --old-repeat only')
@@ -42,10 +49,13 @@ def main():
             if exports:
                 parser.error('Publish --hotpot annotations before scoring the search panel')
             result = search.hotpot(spec, read(args.hotpot, limit=512*1024*1024), args.corpus)
+        elif args.calibrate_search:
+            result = search.calibrate(spec, read(args.annotations), args.corpus, exports)
         else:
             if exports.keys() != set(search.CELLS):
                 parser.error('Paired scoring needs four cell exports and --old-repeat')
-            result = search.panel(spec, read(args.annotations), args.corpus, exports)
+            adoption = read(args.search_adoption) if args.search_adoption else None
+            result = search.panel(spec, read(args.annotations), args.corpus, exports, adoption=adoption)
     elif args.search_prefixes:
         if not args.output or exports or args.corpus or args.hotpot or args.annotations:
             parser.error('Prefix preparation needs --output and a plan/query manifest only')

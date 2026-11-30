@@ -582,12 +582,13 @@ def main():
     parser.add_argument("--allow-test", action="store_true")
     parser.add_argument('--search-probe', help='Prepared fixed-prefix study manifest')
     parser.add_argument('--search-cell', choices=search.CELLS)
+    parser.add_argument('--search-adoption', help='Select the new checkpoint branch from a disjoint calibration receipt')
     parser.add_argument("--run", action="store_true")
     parser.add_argument('--workspace', type=Path, default=Path('.'))
     args = parser.parse_args()
-    if bool(args.search_probe) != bool(args.search_cell) or (args.search_probe and
+    if (args.search_cell and args.search_adoption) or bool(args.search_probe) != bool(args.search_cell or args.search_adoption) or (args.search_probe and
             (args.stage != 'evaluate' or args.split != 'validation' or args.resume or args.allow_test)):
-        parser.error('Use --search-probe and --search-cell together for validation without --resume')
+        parser.error('Use --search-probe with one of --search-cell or --search-adoption for validation without --resume')
     workspace = args.workspace.resolve(strict=True)
     root = (workspace/args.root).resolve()
     protocol = root / "protocol.json"
@@ -622,13 +623,20 @@ def main():
         raise ValueError("Arm runtime configuration changed after freezing")
     attempt = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     resume = str((workspace/args.resume).resolve()) if args.resume else None
-    probe = None
+    probe, adoption = None, None
     if args.search_probe:
-        probe, resume = search_protocol(args.search_probe, args.search_cell, frozen, root, args.arm, workspace)
+        probe, resume = search_protocol(args.search_probe, args.search_cell or 'new_semantic', frozen, root, args.arm, workspace)
+        probe['source_sha256'] = canonical_hash({key: current['fingerprints'][key]['sha256']
+            for key in ('method_source', 'official_source')})
+        if args.search_adoption:
+            adoption = read(relative(workspace, args.search_adoption))
+            scope = {key: probe[key] for key in search.ADOPTION_SCOPE if key != 'environment_sha256'}
+            probe['cell'] = search.adopt(adoption, probe['prefixes'], scope)
+            probe['adoption_sha256'] = canonical_hash(adoption)
     command, env = launch_spec(frozen, root, args.arm, stage=args.stage, split=args.split, resume=resume, attempt=attempt)
     preview = dict(run=args.run, arm=args.arm, stage=args.stage, command=command, qwen_updates=args.stage == 'train')
     if probe is not None:
-        target = root/args.arm/'search'/args.search_cell/attempt
+        target = root/args.arm/'search'/probe['cell']/attempt
         probe_file = target/'protocol.json'
         command = [arg for arg in command if not arg.startswith(('++ray_init.namespace=', '++trainer.validation_data_dir='))]
         command.extend(('++actor_rollout_ref.env.search_probe_path='+json.dumps(str(probe_file)),
@@ -636,7 +644,9 @@ def main():
         env.update(SEARL_DYNAMIC_REGISTRY=str(target/'runtime/registry.json'),
             RL_FACTORY_SEARCH_CACHE_DIR=str(target/'runtime/searchcache'),
             LOG_PATH=str(target/'rollout.log'), WANDB_DIR=str(target/'wandb'))
-        preview.update(command=command, search_report=str(target/'search.jsonl'))
+        preview.update(command=command, search_report=str(target/'search.jsonl'), search_cell=probe['cell'])
+        if adoption:
+            preview['search_adoption_sha256'] = probe['adoption_sha256']
     print(json.dumps(dict(preview, log=env['LOG_PATH'])))
     if not args.run:
         return
@@ -645,6 +655,9 @@ def main():
     identity = dict(pid=os.getpid(), attempt=attempt, arm=args.arm, root=str(root))
     with allocation(root, workspace, identity, shared=frozen['config'].get('design') is not None):
         environment = environment_identity()
+        environment_hash = canonical_hash(environment)
+        if adoption and adoption['scope']['environment_sha256'] != environment_hash:
+            raise ValueError('Search adoption calibration belongs to a different evaluation environment')
         environment_file = root / "environment.json" if probe is None else target/'environment.json'
         if environment_file.exists():
             if read(environment_file) != environment:
@@ -652,13 +665,12 @@ def main():
         else:
             write_new(environment_file, environment)
         if probe is not None:
-            probe.update(source_sha256=canonical_hash({key: current['fingerprints'][key]['sha256']
-                for key in ('method_source', 'official_source')}), environment_sha256=canonical_hash(environment))
+            probe['environment_sha256'] = environment_hash
             write_new(probe_file, probe)
         write_new(record, {"command": command, "stage": args.stage, "split": args.split,
                            "protocol_sha256": canonical_hash(frozen),
                            "resume": args.resume if probe is None else Path(resume).relative_to(workspace).as_posix(),
-                           "environment_sha256": canonical_hash(environment)})
+                           "environment_sha256": environment_hash})
         result = subprocess.run(command, cwd=frozen["config"]["official_root"], env=env, check=False)
         write_new(record.with_suffix(".result.json"), {"exit_code": result.returncode})
         raise SystemExit(result.returncode)
