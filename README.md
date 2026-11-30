@@ -10,9 +10,11 @@ The original ordering experiments achieve state-of-the-art pass@1 performance in
 
 A successful run can establish where a tool argument came from. Its chronological order also includes incidental actions. If a lookup produces an ID, an unrelated check runs, and a final tool consumes the ID, the reusable relation connects the lookup result directly to the final tool's argument. The same relation survives moving the unrelated check.
 
-The same executed argument can be written as a literal or an explicit reference. EvoCond uses both forms to learn links from versioned output fields to versioned required arguments. An explicit transfer must pass the ledger checks. A literal seeds a link only when its exact value matches one prior output field and the same field-to-argument relation matches different values on two distinct successful training questions in the publication window. This recovers a possible way to supply the argument. The rule stores field paths and tool versions. Task IDs and value hashes used for corroboration are discarded at the barrier.
+The same executed argument can be written as a literal or an explicit reference. Two tools can produce the same varying value because they share an input. EvoCond excludes direct input echoes and treats uniquely matched literals as candidates. Matching different values on two distinct successful training questions qualifies a link for a provisional hint. An explicit transfer in a successful training episode confirms materialized dataflow through the execution ledger. The confirmation records that the value flowed through the reference in that call. Measuring the effect on task success requires a separate intervention.
 
-At execution, the actor sees the semantic tool list and optional references into its current results. A hint contains a current call ID and JSON Pointer. When a required field has conflicting candidate values, it receives no hint. The argument resolver dereferences a selected hint and applies the ordinary input checks.
+The paired checkpoint retains a bounded set of pending candidates per target with at most two question and value fingerprints each, so sparse observations can combine across publication windows and restarts. Confirmed links and proposals contain only field paths and tool versions. Legacy banks lacked evidence labels and are read as proposals until verified by an explicit transfer.
+
+At execution, the actor sees the semantic tool list and optional references into its current results. A hint contains a current call ID and JSON Pointer. Confirmed hints take precedence, and provisional hints ask the actor to verify suitability. A field with conflicting candidate values receives no hint from that tier. The argument resolver dereferences a selected hint and applies the ordinary input checks.
 
 Ordinary binding resolves a source the caller has already specified. EvoCond learns where to suggest looking for that source. GTool uses dependencies to plan tool sequences. ToolGraph compiles a catalog-level dependency graph and uses it to score candidate actions, with its LLM estimator reading concrete arguments. EvoCond uses execution receipts to suggest a live operand while keeping the semantic ordering. Its bank is written from training only at the standard publication barrier. [GTool](https://proceedings.iclr.cc/paper_files/paper/2026/hash/715cf37ace0cb884530ab593eea6a50c-Abstract-Conference.html) · [ToolGraph](https://arxiv.org/html/2611.20569)
 
@@ -21,9 +23,9 @@ Ordinary binding resolves a source the caller has already specified. EvoCond lea
 | `evocond` | The original relation-ordering policy |
 | `references` | Semantic tools and the explicit reference syntax |
 | `explicit` | The same interface with hints learned from explicit transfers |
-| `dataflow` | The same hints with additional links seeded from corroborated literals |
+| `dataflow` | Confirmed hints and provisional hints from corroborated literals |
 
-Run the existing `configs`, `prepare`, `train`, and `evaluate` stages with `--suite dataflow` on a fresh study root. Start every condition from the same weights and splits. Phase reports distinguish literal candidates, new links seeded from literals, and explicit links. Episode outcomes record hints offered, successful references, and references matching a hint from the decision that produced the call. The summary reports the cold-start comparison between `dataflow` and `explicit` across seeds. [run.py](run.py) · [summary.py](summary.py)
+Run the existing `configs`, `prepare`, `train`, and `evaluate` stages with `--suite dataflow` on a fresh study root. Start every condition from the same weights and splits. Phase reports distinguish pending candidates, new proposals, and actual confirmations. Episode outcomes record hints offered, successful references, and references matching a hint from the decision that produced the call. The summary reports the cold-start comparison between `dataflow` and `explicit` across seeds. [run.py](run.py) · [summary.py](summary.py)
 
 ## Architecture
 

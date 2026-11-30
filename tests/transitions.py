@@ -5,9 +5,9 @@
 from copy import deepcopy
 import unittest
 from control.isolation import ModelToolInputError, canonical_hash
-from control.evidence import (BINDINGS, REFERENCE, call_record, collect_operands,
-    operand_observations, operands, reference_parameters,
-    remember_operands, resolve_arguments, transition_feedback, validate_operands, validate_record)
+from control.evidence import (LEGACY_BINDINGS, REFERENCE, call_record, collect_operands, new_operands,
+    operand_observations, operand_witnesses, operands, publish_operands, reference_parameters,
+    resolve_arguments, transition_feedback, validate_operands, validate_record)
 def reference(call_id="call1", path="/value"):
     return {REFERENCE: {"call_id": call_id, "path": path}}
 def source(**kwargs):
@@ -104,7 +104,7 @@ class TransitionTests(unittest.TestCase):
         target = call_record('target', 'consumer', 'b'*64, True, args, 14, bindings)
         links, _ = operand_observations([first, unrelated, target], tools)
         self.assertEqual(links, operand_observations([first, target], tools)[0])
-        memory = remember_operands(dict(format=BINDINGS, targets={}), links, 4)
+        memory, _ = publish_operands(new_operands(), set(links), {}, 4)
         validate_operands(memory, tools)
         self.assertEqual(memory['targets'], {'b'*64: [['a'*64, '/value', 'x']]})
         literal = call_record('target', 'consumer', 'b'*64, True, args, 14)
@@ -146,6 +146,65 @@ class TransitionTests(unittest.TestCase):
         self.assertEqual(observation(True), [])
         late = call_record('target', 'consumer', 'b'*64, True, {'x': 17}, None)
         self.assertEqual(operand_observations([late, source(result={'value': 17})], tools, infer=True), ([], []))
+
+    def test_shared_input_can_propose_a_link_but_cannot_confirm_it(self):
+        tools = {'a'*64: {}, 'b'*64: dict(name='consumer', code='def consumer(x: int):\n    return x')}
+        visible = [dict(name='consumer', tool_version='b'*64)]
+        memory = new_operands()
+        for base, value in (('c'*64, 17), ('d'*64, 42)):
+            first = call_record('first', 'producer', 'a'*64, True, {'common': value-1}, {'value': value})
+            target = call_record('target', 'consumer', 'b'*64, True, {'x': value}, None)
+            direct, candidates = operand_observations([first, target], tools, infer=True)
+            self.assertEqual(direct, [])
+            self.assertEqual(len(candidates), 1)
+            pending = operand_witnesses(memory)
+            collect_operands(pending, candidates, base)
+            memory, _ = publish_operands(memory, set(), pending, 4)
+            validate_operands(memory, tools)
+        self.assertEqual(memory['targets'], {})
+        self.assertEqual(memory['pending'], {})
+        self.assertEqual(operands(memory, tools, visible, [first]), [])
+        hint, = operands(memory, tools, visible, [first], allow_proposals=True)
+        self.assertEqual(hint['status'], 'proposed')
+        args, transfers = resolve_arguments({'x': hint['value']}, [first])
+        self.assertEqual(args, {'x': 42})
+        changed = call_record('first', 'producer', 'a'*64, True, first['arguments'], {'value': 43})
+        self.assertEqual(resolve_arguments({'x': hint['value']}, [changed])[0], {'x': 43})
+        self.assertEqual(resolve_arguments({'x': 42}, [changed])[0], {'x': 42})
+        actual = call_record('target', 'consumer', 'b'*64, True, args, None, transfers)
+        direct, candidates = operand_observations([first, actual], tools, infer=True)
+        self.assertEqual(candidates, [])
+        memory, report = publish_operands(memory, set(direct), {}, 4)
+        validate_operands(memory, tools)
+        self.assertEqual(report['confirmed_proposals'], 1)
+        self.assertEqual(memory['proposals'], {})
+        self.assertEqual(operands(memory, tools, visible, [first]), [dict(tool='consumer', argument='x', value=hint['value'])])
+
+    def test_echoes_are_excluded_and_legacy_links_are_proposals(self):
+        tools = {'a'*64: {}, 'b'*64: dict(name='consumer', code='def consumer(x: int):\n    return x')}
+        record = call_record('first', 'producer', 'a'*64, True, {'common': [17]}, {'value': 17})
+        target = call_record('target', 'consumer', 'b'*64, True, {'x': 17}, None)
+        self.assertEqual(operand_observations([record, target], tools, infer=True), ([], []))
+        legacy = dict(format=LEGACY_BINDINGS, targets={'b'*64: [['a'*64, '/value', 'x']]})
+        validate_operands(legacy, tools)
+        visible = [dict(name='consumer', tool_version='b'*64)]
+        self.assertEqual(operands(legacy, tools, visible, [record], allow_proposals=True), [])
+        non_echo = source(result={'value': 17})
+        self.assertEqual(operands(legacy, tools, visible, [non_echo]), [])
+        hint, = operands(legacy, tools, visible, [non_echo], allow_proposals=True)
+        self.assertEqual(hint['status'], 'proposed')
+        memory, _ = publish_operands(legacy, set(), {}, 4)
+        validate_operands(memory, tools)
+        self.assertEqual(memory['targets'], {})
+        self.assertEqual(memory['proposals'], legacy['targets'])
+
+    def test_pending_witnesses_are_bounded_per_target(self):
+        links = [('b'*64, 'a'*64, f'/field{i}', 'x') for i in range(3)]
+        pending = {}
+        collect_operands(pending, [(link, 'c'*64) for link in links], 'd'*64)
+        memory, report = publish_operands(new_operands(), set(), pending, 2)
+        self.assertEqual(list(operand_witnesses(memory)), links[1:])
+        self.assertEqual(report['pending'], 2)
 if __name__ == "__main__":
     unittest.main()
 

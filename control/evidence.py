@@ -8,7 +8,8 @@ import re
 from control.isolation import ModelToolInputError, canonical_hash, finite_inputs, function_schema
 from control.contracts import _schema_check
 FORMAT = "searl_explicit_dataflow_v1"
-BINDINGS = 'evocond_operand_memory_v1'
+BINDINGS = 'evocond_operand_memory_v2'
+LEGACY_BINDINGS = 'evocond_operand_memory_v1'
 REFERENCE = "__searl_result_ref__"
 IDENTITY = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 VERSION = re.compile(r"[0-9a-f]{64}\Z")
@@ -144,14 +145,17 @@ def _fits(value, schema):
     return bool(schema.get('type')) and not any(_schema_check(value, schema))
 def _literal(value):
     return type(value) in (int, float) or isinstance(value, str) and bool(value.strip())
-def _fields(value, path=''):
+def _fields(value, path='', *, arrays=False):
     if len(path) > 1024:
         return
     if _literal(value):
         yield path, canonical_hash(value)
     elif isinstance(value, dict):
         for field, child in value.items():
-            yield from _fields(child, path+'/'+_escape(field))
+            yield from _fields(child, path+'/'+_escape(field), arrays=arrays)
+    elif isinstance(value, list) and arrays:
+        for index, child in enumerate(value):
+            yield from _fields(child, path+'/'+str(index), arrays=True)
 def operand_observations(ledger, tools, *, infer=False):
     'Read explicit transfers and unique literal candidates from a successful episode.'
     known, contracts, links = {}, {}, set()
@@ -186,16 +190,19 @@ def operand_observations(ledger, tools, *, infer=False):
                         continue
                     value_hash = canonical_hash(value)
                     sources = available.get(value_hash, ())
-                    if len(sources) == 1:
+                    if len(sources) == 1 and None not in sources:
                         source, path = next(iter(sources))
                         candidates.add(((version, source, path, field), value_hash))
         known[target['call_id']] = target
         if infer and target['success'] and target['result_available'] and version in tools:
+            inputs = {value for _, value in _fields(target['arguments'], arrays=True)}
             for path, value_hash in _fields(target['result']):
-                available.setdefault(value_hash, set()).add((version, path))
+                # Keep input echoes as competing sources, never as literal evidence.
+                source = (version, path) if value_hash not in inputs else None
+                available.setdefault(value_hash, set()).add(source)
     return sorted(links), sorted(candidates)
 def collect_operands(window, candidates, base):
-    'Retain only enough within-window evidence to establish independent value variation.'
+    'Retain two witnesses for independent value variation.'
     for link, value in candidates:
         seen = window.get(link, ())
         if seen is None or (base, value) in seen:
@@ -204,61 +211,121 @@ def collect_operands(window, candidates, base):
             window[link] = None
         elif len(seen) < 2:
             # Two unmatched witnesses share a base or a value and cover future comparisons.
+            window.pop(link, None)
             window[link] = (*seen, (base, value))
 def validate_operands(memory, tools):
-    if not isinstance(memory, dict) or memory.get('format') != BINDINGS or not isinstance(memory.get('targets'), dict):
+    if not isinstance(memory, dict) or memory.get('format') not in (BINDINGS, LEGACY_BINDINGS):
         raise ValueError('Malformed operand memory')
-    for version, links in memory['targets'].items():
-        if version not in tools or not isinstance(links, list):
-            raise ValueError('Operand memory has an unknown target')
-        seen = set()
-        for link in links:
-            if not isinstance(link, list) or len(link) != 3 or any(not isinstance(value, str) for value in link):
-                raise ValueError('Malformed operand link')
-            source, path, field = link
-            if (source not in tools or len(path) > 1024 or (path and not path.startswith('/'))
-                    or re.search(r'~(?![01])', path) or not field.isidentifier() or len(field) > 128 or tuple(link) in seen):
-                raise ValueError('Invalid or duplicate operand link')
-            seen.add(tuple(link))
-def remember_operands(memory, links, limit):
-    result = deepcopy(memory)
+    tables = ('targets', 'proposals', 'pending') if memory['format'] == BINDINGS else ('targets',)
+    if set(memory) != {'format', *tables}:
+        raise ValueError('Malformed operand memory fields')
+    seen = set()
+    for table in tables:
+        if not isinstance(memory.get(table), dict):
+            raise ValueError('Malformed operand table')
+        for target, rows in memory[table].items():
+            if target not in tools or not isinstance(rows, list):
+                raise ValueError('Operand memory has an unknown target')
+            for row in rows:
+                if (not isinstance(row, list) or len(row) != (4 if table == 'pending' else 3)
+                        or any(not isinstance(value, str) for value in row[:3])):
+                    raise ValueError('Malformed operand link')
+                source, path, field = row[:3]
+                key = (target, source, path, field)
+                if (source not in tools or len(path) > 1024 or (path and not path.startswith('/'))
+                        or re.search(r'~(?![01])', path) or not field.isidentifier() or len(field) > 128 or key in seen):
+                    raise ValueError('Invalid or duplicate operand link')
+                if table == 'pending':
+                    support = row[3]
+                    if (not isinstance(support, list) or not 1 <= len(support) <= 2
+                            or any(not isinstance(pair, list) or len(pair) != 2 or
+                                any(not isinstance(value, str) or VERSION.fullmatch(value) is None for value in pair)
+                                for pair in support)):
+                        raise ValueError('Malformed pending operand witnesses')
+                    if len(support) == 2:
+                        (base, value), (other_base, other_value) = support
+                        if (base == other_base) == (value == other_value):
+                            raise ValueError('Pending witnesses must share exactly one coordinate')
+                seen.add(key)
+def new_operands():
+    return dict(format=BINDINGS, targets={}, proposals={}, pending={})
+def _links(table):
+    return {(target, *row) for target, rows in table.items() for row in rows}
+def operand_witnesses(memory):
+    return {(target, source, path, field): tuple(tuple(pair) for pair in support)
+        for target, rows in memory.get('pending', {}).items() for source, path, field, support in rows}
+def _remember(table, links, limit):
+    table = deepcopy(table)
     for target, source, path, field in sorted(set(links)):
         link = [source, path, field]
-        existing = result['targets'].get(target, [])
-        result['targets'][target] = ([item for item in existing if item != link]+[link])[-limit:]
-    return result
-def operands(memory, tools, schemas, ledger):
+        existing = table.get(target, [])
+        table[target] = ([item for item in existing if item != link]+[link])[-limit:]
+    return table
+def publish_operands(memory, explicit, witnesses, limit):
+    legacy = memory['format'] == LEGACY_BINDINGS
+    targets = {} if legacy else memory['targets']
+    previous_proposals = memory['targets'] if legacy else memory['proposals']
+    known, proposed = _links(targets), _links(previous_proposals)
+    result = new_operands()
+    result['targets'] = _remember(targets, explicit, limit)
+    confirmed = _links(result['targets'])
+    proposals = {link for link, support in witnesses.items() if support is None}-known-proposed-explicit
+    unused = {target: [row for row in rows if (target, *row) not in explicit]
+              for target, rows in previous_proposals.items()}
+    result['proposals'] = _remember({target: rows[-limit:] for target, rows in unused.items() if rows},
+        proposals, limit)
+    retained_proposals = _links(result['proposals'])
+    active = confirmed | retained_proposals | explicit
+    for (target, source, path, field), support in witnesses.items():
+        if support is not None and (target, source, path, field) not in active:
+            result['pending'].setdefault(target, []).append([source, path, field, [list(pair) for pair in support]])
+    result['pending'] = {target: rows[-limit:] for target, rows in result['pending'].items()}
+    report = dict(new_literal_proposals=len(proposals & retained_proposals),
+        new_confirmed_links=len(confirmed-known), confirmed_proposals=len(confirmed & proposed),
+        proposals=len(retained_proposals), pending=sum(map(len, result['pending'].values())))
+    return result, report
+def operands(memory, tools, schemas, ledger, *, allow_proposals=False):
     'Offer one unambiguous live operand per visible tool.'
     available = {}
     for call in ledger:
         if call['success'] and call['result_available'] and call['tool_version'] in tools:
             available.setdefault(call['tool_version'], []).append(call)
+    legacy = memory['format'] == LEGACY_BINDINGS
+    tables = [({}, False)] if legacy else [(memory['targets'], False)]
+    if allow_proposals:
+        tables.append((memory['targets'] if legacy else memory['proposals'], True))
     hints = []
     for tool in schemas:
         target = tool['tool_version']
-        links = memory['targets'].get(target)
-        if not links:
+        if not any(target in table for table, _ in tables):
             continue
         spec = tools[target]
         schema = function_schema(spec['code'], spec['name'])
-        choices = {}
-        for version, path, field in links:
-            if field not in schema['required']:
-                continue
-            for call in available.get(version, ()):
-                try:
-                    value = _pointer(call['result'], path)
-                except ModelToolInputError:
+        blocked = set()
+        for table, provisional in tables:
+            choices = {}
+            for version, path, field in table.get(target, ()):
+                if field not in schema['required'] or field in blocked:
                     continue
-                if _fits(value, schema['properties'][field]):
+                for call in available.get(version, ()):
+                    try:
+                        value = _pointer(call['result'], path)
+                    except ModelToolInputError:
+                        continue
+                    if not _fits(value, schema['properties'][field]):
+                        continue
                     key = canonical_hash(value)
+                    if provisional and any(key == item for _, item in _fields(call['arguments'], arrays=True)):
+                        continue
                     choices.setdefault(field, {})[key] = {'call_id': call['call_id'], 'path': path}
-        for field in schema['required']:
-            values = choices.get(field, {})
-            if len(values) == 1:
-                hints.append(dict(tool=tool['name'], argument=field,
-                    value={REFERENCE: next(iter(values.values()))}))
+            field = next((field for field in schema['required'] if len(choices.get(field, ())) == 1), None)
+            if field is not None:
+                hint = dict(tool=tool['name'], argument=field, value={REFERENCE: next(iter(choices[field].values()))})
+                if provisional:
+                    hint['status'] = 'proposed'
+                hints.append(hint)
                 break
+            blocked.update(choices)
     return hints
 def reference_parameters(parameters):
     'Expose the shared reference syntax without weakening resolved validation.'

@@ -94,13 +94,13 @@ class StageTests(unittest.TestCase):
         self.runtime.release_completed()
         self.assertEqual(dynamic.digest(dispatcher.registry), before)
 
-    def test_operand_bank_seeds_from_literals_across_two_batches_without_explicit_references(self):
-        for variant in ('dataflow', 'explicit'):
-            with self.subTest(variant=variant):
-                root = self.runtime.root/variant
+    def test_literal_candidates_cross_windows_and_restart_without_becoming_confirmed(self):
+        for variant, batches in (('dataflow', 2), ('dataflow', 1), ('explicit', 1)):
+            with self.subTest(variant=variant, batches=batches):
+                root = self.runtime.root/f'{variant}{batches}'
                 root.mkdir()
                 config = dict(self.config, root=str(root), registry_path=str(root/'registry.json'),
-                    contextual=dict(self.config['contextual'], variant=variant, frozen_batches=2))
+                    contextual=dict(self.config['contextual'], variant=variant, frozen_batches=batches))
                 dispatcher = dispatcher_class()(config['registry_path'], Backend(), initial_registry=self.dispatcher.registry)
                 runtime = Runtime(config, dispatcher, encoder=Encoder())
                 source, target = (dispatcher.registry['aliases'][name] for name in ('add', 'format'))
@@ -115,11 +115,20 @@ class StageTests(unittest.TestCase):
                     runtime.release_completed()
                     if phase == 0:
                         self.assertEqual(dispatcher.registry['operands']['targets'], {})
+                        self.assertEqual(dispatcher.registry['operands']['proposals'], {})
+                        if batches == 1:
+                            snapshot = json.loads(json.dumps(runtime.snapshot()))
+                            self.assertEqual(bool(snapshot['registry']['operands']['pending']), variant == 'dataflow')
+                            dispatcher = dispatcher_class()(config['registry_path'], Backend())
+                            runtime = Runtime(config, dispatcher, encoder=Encoder())
+                            runtime.restore(snapshot)
                 expected = {target: [[source, '/value', 'x']]} if variant == 'dataflow' else {}
-                self.assertEqual(dispatcher.registry['operands']['targets'], expected)
+                self.assertEqual(dispatcher.registry['operands']['targets'], {})
+                self.assertEqual(dispatcher.registry['operands']['proposals'], expected)
                 report = json.loads((root/'phases/phase1.json').read_text(encoding='utf-8'))
                 self.assertEqual(report['operand_memory']['references'], 0)
-                self.assertEqual(report['operand_memory']['new_literal_links'], int(variant == 'dataflow'))
+                self.assertEqual(report['operand_memory']['new_literal_proposals'], int(variant == 'dataflow'))
+                self.assertEqual(report['operand_memory']['new_confirmed_links'], 0)
                 self.assertEqual(runtime.engine.operand_window, (set(), {}))
     def test_evaluation_never_mutates_training_bank(self):
         before = dynamic.digest(self.dispatcher.registry)

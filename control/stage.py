@@ -73,12 +73,13 @@ class Engine:
         self.options = settings(runtime.config['contextual'])
         self.operand_mode = self.options['variant'] in OPERAND_MODES
         self.operand_memory = self.options['variant'] in BINDING_MODES
+        self.operand_inference = self.options['variant'] == 'dataflow'
         self.encoder, self.encoder_id = runtime.encoder, runtime.config['encoder_id']
         self.phase, self.groups, self.logs = 0, {}, []
         registry = identity.attach(runtime.dispatcher.registry)
         registry.setdefault('relations', relations.new(**{key: self.options[key] for key in ('horizon', 'limit', 'bandwidth', 'decay', 'shrinkage')}))
         if self.operand_memory:
-            registry.setdefault('operands', dict(format=evidence.BINDINGS, targets={}))
+            registry.setdefault('operands', evidence.new_operands())
         runtime.dispatcher.replace_registry(registry, expected_sha256=dynamic.digest(runtime.dispatcher.registry))
         self.alignment = identity.initialize(registry, self.encoder, self.encoder_id)
         if self.operand_mode or self.options['variant'] in ('simple', 'noidentity'):
@@ -297,9 +298,11 @@ class Engine:
         if self.operand_mode:
             output['note'] = evidence.REFERENCE_NOTE
             output['operand_hints'] = evidence.operands(self.registry['operands'], registry['semantic'],
-                output['schemas'], context['calls']) if self.operand_memory else []
+                output['schemas'], context['calls'], allow_proposals=self.operand_inference) if self.operand_memory else []
             if output['operand_hints']:
                 hints = json.dumps(output['operand_hints'], separators=(',', ':')).replace('<', '\\u003c').replace('>', '\\u003e')
+                if any(row.get('status') == 'proposed' for row in output['operand_hints']):
+                    output['note'] += ' A proposed reference is based on matching values. Verify it against the task.'
                 output['note'] += (' Optional argument references from this episode. Use a reference only if its value '
                     'fits the current task and argument. ' + hints)
         if probe:
@@ -314,6 +317,7 @@ class Engine:
             relation_support=fatigue.support(result), adoption=output['adoption'])
         if self.operand_mode:
             telemetry['operand_hints'] = len(output['operand_hints'])
+            telemetry['proposed_operand_hints'] = sum(row.get('status') == 'proposed' for row in output['operand_hints'])
         with (self.runtime.root/'retrievals.jsonl').open('a', encoding='utf-8') as stream:
             stream.write(json.dumps(telemetry, sort_keys=True, allow_nan=False)+'\n')
         self.charge(context, 'retrieval', dict(seconds=time.monotonic()-started))
@@ -380,6 +384,8 @@ class Engine:
             raise ValueError('Publish only after all G original rollouts per question finish')
         registry = deepcopy(self.pending_registry if self.pending_registry is not None else self.registry)
         explicit, witnesses = set(self.operand_window[0]), dict(self.operand_window[1])
+        if self.operand_inference and self.pending_registry is None:
+            witnesses = evidence.operand_witnesses(registry['operands'])
         for base, rows in sorted(groups.items()):
             for row in sorted(rows, key=lambda row: row['ordinal']):
                 private = row['dispatcher'].registry
@@ -398,7 +404,7 @@ class Engine:
                     for row in rows:
                         if row['terminal_success']:
                             links, candidates = evidence.operand_observations(row['calls'],
-                                row['dispatcher'].registry['semantic'], infer=self.options['variant'] == 'dataflow')
+                                row['dispatcher'].registry['semantic'], infer=self.operand_inference)
                             explicit.update(links)
                             evidence.collect_operands(witnesses, candidates, base)
                 continue
@@ -418,14 +424,10 @@ class Engine:
         if expected != dynamic.digest(self.registry):
             raise ValueError('Shared bank mutated while its phase was frozen')
         boundary = windows.barrier(self.phase+1, self.runtime.config.get('epoch_batches'), self.options['frozen_batches'])
-        seeded = set()
+        operand_report = {}
         if boundary and self.operand_memory:
-            known = {(target, *link) for target, links in registry['operands']['targets'].items() for link in links}
-            seeded = {link for link, support in witnesses.items() if support is None} - explicit - known
-            memory = evidence.remember_operands(registry['operands'], seeded, self.options['limit'])
-            registry['operands'] = evidence.remember_operands(memory, explicit, self.options['limit'])
-            retained = {(target, *link) for target, links in registry['operands']['targets'].items() for link in links}
-            seeded.intersection_update(retained)
+            registry['operands'], operand_report = evidence.publish_operands(registry['operands'], explicit,
+                witnesses, self.options['limit'])
         labels = [row for row in self.logs if row['snapshot'] == self.snapshot]
         report = dict(format=FORMAT, phase=self.phase, snapshot=self.snapshot, base_questions=len(groups), adoption_protocol=bandit.PROTOCOL,
             original_rollouts=len(training), interventions=sum(row['interventions'] for row in labels), base_observations=len(labels), extra_rollouts=0,
@@ -484,11 +486,10 @@ class Engine:
             if not boundary:
                 report['window_role'] = 'frozen_bank_until_barrier'
             report['operand_memory'] = dict(links=sum(map(len, registry.get('operands', {}).get('targets', {}).values())),
-                explicit_window_links=len(explicit), literal_window_candidates=len(witnesses),
-                new_literal_links=len(seeded),
+                explicit_window_links=len(explicit), tracked_literal_candidates=len(witnesses),
                 offered=sum(row['operand_counts']['offered'] for row in training),
                 references=sum(row['operand_counts']['references'] for row in training),
-                matched_hints=sum(row['operand_counts']['matched_hints'] for row in training))
+                matched_hints=sum(row['operand_counts']['matched_hints'] for row in training), **operand_report)
         with (self.runtime.root/'interventions.jsonl').open('a', encoding='utf-8') as stream:
             for row in labels:
                 stream.write(json.dumps(row, sort_keys=True, allow_nan=False)+'\n')
