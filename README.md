@@ -240,7 +240,7 @@ python -B test.py
 mkdir -p outputs
 ```
 
-Run [source.py](source.py) with `--run` after cloning or pulling source updates to restore the pinned configurations, prompts, package map, and native launch scripts. Existing local settings are preserved. A recognized older source receipt is refreshed after the bundled source passes verification. The command downloads no models or datasets.
+Run [source.py](source.py) with `--run` after cloning or pulling source updates to restore the pinned configurations, prompts, package map, and native launch scripts. The bundled data, model, and output defaults are relative to the working directory of the corresponding launcher. The restore command refreshes recognized older bundled files and their verified source receipt, and preserves customized settings. Set `ANDROID_SDK_ROOT`, `NGINX_HOME`, or `VERL_SHM_ROOT` to override the corresponding optional system location. The command downloads no models or datasets.
 
 Run commands from the repository root in a Linux shell. Place the exact dependency lock for the selected CUDA environment at `assets/deployment/requirements.txt` before the lock-specific commands. The initial native audit reads upstream dependency declarations; the next command checks the supplied lock, and `--run` installs it. Keep the repository root on `PYTHONPATH` when invoking the bundled baseline directly. The experiment launcher sets this automatically for its workers.
 

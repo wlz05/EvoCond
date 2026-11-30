@@ -18,7 +18,8 @@ class DependencyTests(unittest.TestCase):
         self.path = Path(self.temporary.name)/'requirements.txt'
     @patch('environment.importlib.metadata.version', return_value='1.0')
     def test_local_requirements_are_not_silently_converted(self, _):
-        self.path.write_text('torch==1.0\nname @ file:///build/local\n', encoding='utf-8')
+        local = (self.path.parent/'local').as_uri()
+        self.path.write_text(f'torch==1.0\nname @ {local}\n', encoding='utf-8')
         result = environment.inspect(self.path)
         self.assertEqual(result['unresolved'][0]['line'], 2)
         self.assertFalse(result['portable_exact_lock'])

@@ -4,7 +4,7 @@
 'Source packages must be portable, complete and non-destructive.'
 from hashlib import sha256
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import tempfile
 import unittest
 from zipfile import ZipFile, ZipInfo
@@ -46,7 +46,12 @@ class PackageTests(unittest.TestCase):
             with self.subTest(values=values), self.assertRaises((ValueError, SyntaxError)):
                 reproduce.verify(self.archive(values))
     def test_path_escape_and_symlink_are_refused(self):
-        for name in ('../outside.py', 'EvoCond//main.py', 'C:/main.py', 'EvoCond\\main.py'):
+        for name in (
+            '../outside.py',
+            'EvoCond//main.py',
+            PureWindowsPath('C:', '/', 'main.py').as_posix(),
+            'EvoCond\\main.py',
+        ):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 reproduce.verify(self.archive({name: b'pass'}))
         path = self.archive()

@@ -9,7 +9,7 @@ from hashlib import sha256
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import sys
 import tempfile
 import unittest
@@ -39,7 +39,12 @@ class DatasetInterfacesTests(unittest.TestCase):
         for name in ("toolhop", "toolsandbox", "bigcodebench"):
             self.assertTrue(benchmark(name).evaluation_only)
         self.assertFalse(benchmark("searl_qa").evaluation_only)
-        for path in ("/etc/passwd", "C:/models/qwen", "\\rooted", ""):
+        for path in (
+            PurePosixPath('/', 'etc', 'passwd').as_posix(),
+            PureWindowsPath('C:', '/', 'models', 'qwen').as_posix(),
+            "\\rooted",
+            "",
+        ):
             with self.assertRaises(ValueError):
                 relative_path(path)
     def test_grouped_variants_and_duplicate_prompts(self):

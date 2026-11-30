@@ -3,7 +3,7 @@
 
 import json
 from hashlib import sha256
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -46,7 +46,14 @@ class OverlayTests(unittest.TestCase):
                 install(root, overlay, True)
     def test_path_confinement(self):
         with tempfile.TemporaryDirectory() as temp:
-            for name in ("../outside", "envs/../../outside", "/etc/passwd", "C:/x", ".git/config", "envs\\x.py"):
+            for name in (
+                "../outside",
+                "envs/../../outside",
+                PurePosixPath('/', 'etc', 'passwd').as_posix(),
+                PureWindowsPath('C:', '/', 'x').as_posix(),
+                ".git/config",
+                "envs\\x.py",
+            ):
                 with self.subTest(name=name), self.assertRaises(ValueError):
                     safe_path(Path(temp), name)
     @patch('overlay.subprocess.check_output', return_value=PIN)

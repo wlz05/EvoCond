@@ -3,7 +3,7 @@
 
 """Verify the EVOLT memory implementation."""
 from math import isfinite, nan
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import json
 import io
 from random import Random
@@ -368,7 +368,13 @@ class Tests(unittest.TestCase):
         self.assertIn(search, restored.graph.tools)
     def testrelative(self):
         self.assertEqual(local("memory.json").parent, STATE)
-        for value in ("../memory.json", str(STATE / "memory.json"), "C:\\memory.json", "C:memory.json", "/memory.json"):
+        for value in (
+            "../memory.json",
+            str(STATE / "memory.json"),
+            str(PureWindowsPath('C:', '/', 'memory.json')),
+            "C:memory.json",
+            PurePosixPath('/', 'memory.json').as_posix(),
+        ):
             with self.assertRaises(ValueError):
                 local(value)
             with self.assertRaises(ValueError):

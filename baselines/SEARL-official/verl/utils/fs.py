@@ -102,8 +102,13 @@ def verify_copy(src: str, dest: str) -> bool:
     return True
 
 def copy_to_shm(src: str):
-    '\n    Load the model into   /dev/shm   to make the process of loading the model multiple times more efficient.\n    '
-    shm_model_root = "/dev/shm/verl-cache/"
+    """Cache the model in shared memory when the host provides it."""
+    root = os.environ.get("VERL_SHM_ROOT")
+    if not root:
+        root = os.path.join(os.sep, "dev", "shm")
+        if not os.path.isdir(root):
+            return src
+    shm_model_root = os.path.join(root, "verl-cache")
     src_abs = os.path.abspath(os.path.normpath(src))
     dest = os.path.join(shm_model_root, hashlib.md5(src_abs.encode("utf-8")).hexdigest())
     os.makedirs(dest, exist_ok=True)

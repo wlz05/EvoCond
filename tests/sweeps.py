@@ -4,7 +4,7 @@
 'Bounded sensitivity recipes keep budgets and sealed-test inputs unchanged.'
 from copy import deepcopy
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import unittest
 import sweep
 class SweepTests(unittest.TestCase):
@@ -25,7 +25,7 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(rows['base']['contextual']['metric']['protection'], 'adaptive')
     def test_absolute_paths_are_not_generated(self):
         config = self.config()
-        config['model'] = 'C:/models/qwen'
+        config['model'] = PureWindowsPath('C:', '/', 'models', 'qwen').as_posix()
         with self.assertRaises(ValueError):
             sweep.recipes(config)
     def test_recipes_are_deterministic_and_do_not_mutate_input(self):

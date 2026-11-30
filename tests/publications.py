@@ -7,7 +7,7 @@ from hashlib import sha256
 import importlib
 import io
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import shutil
 import sys
 import tempfile
@@ -108,6 +108,23 @@ class PublicationTests(unittest.TestCase):
                         materialize(root, run=True)
                 self.assertEqual((root/RECEIPT).read_bytes(), before)
                 self.assertFalse((baseline/'settings.yaml').exists())
+
+    def test_known_bundled_paths_refresh_with_receipt(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            baseline, before, after, values = self.receipt(root)
+            name = (Path(RECEIPT).parent/'settings.yaml').as_posix()
+            setting = baseline/'settings.yaml'
+            setting.write_bytes(b'number: 7\r\n')
+            with patch('source.resources', return_value=values), \
+                    patch('source.PREVIOUS', {sha256(before).hexdigest()}), \
+                    patch('source.RESOURCE_PREVIOUS', {name: sha256(b'number: 7\n').hexdigest()}):
+                self.assertEqual(materialize(root)['refresh'], [name, RECEIPT])
+                self.assertEqual(setting.read_bytes(), b'number: 7\r\n')
+                self.assertEqual(materialize(root, run=True)['updated'], 2)
+                self.assertEqual(setting.read_bytes(), values[name])
+                self.assertEqual((root/RECEIPT).read_bytes(), after)
+                self.assertEqual(reviewed(baseline, 'pin'), 'pin')
 
     def test_unknown_receipts_are_preserved(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -641,7 +658,7 @@ class AuditTests(unittest.TestCase):
 
     def test_e11_windows_drive_paths_are_rejected_on_posix_too(self):
         path = self.root/'checkpoints.json'
-        self.write(path, dict(format='evocond_checkpoints_v1', checkpoints={'job': 'C:/outside/model'}))
+        self.write(path, dict(format='evocond_checkpoints_v1', checkpoints={'job': PureWindowsPath('C:', '/', 'outside', 'model').as_posix()}))
         with patch.object(run, 'Path', PurePosixPath), self.assertRaises(ValueError):
             run.checkpoints(path)
 

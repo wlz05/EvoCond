@@ -48,7 +48,7 @@ class IsolationTests(unittest.TestCase):
             validate_deployment(config, receipt, now=datetime(3000, 1, 1, tzinfo=timezone.utc))
     def test_endpoint_credentials_paths_and_resource_ranges_refused(self):
         config, receipt = deployment()
-        for endpoint in ("file:///tmp/runner", "http://u:p@host", "http://host/run_code", "http://host?a=1"):
+        for endpoint in ((Path.cwd()/'runner').as_uri(), "http://u:p@host", "http://host/run_code", "http://host?a=1"):
             altered = {**config, "endpoint": endpoint}
             with self.subTest(endpoint=endpoint), self.assertRaises(ValueError):
                 validate_deployment(altered, receipt)

@@ -114,7 +114,7 @@ class MCPManager:
         self.loop.run_forever()
 
     def is_valid_mcp_servers(self, config: dict):
-        'Example of mcp servers configuration:\n        {\n         "mcpServers": {\n            "memory": {\n            "command": "npx",\n            "args": ["-y", "@modelcontextprotocol/server-memory"]\n            },\n            "filesystem": {\n                "command": "npx",\n                "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/allowed/files"]\n            }\n         }\n        }\n        '
+        'Example of mcp servers configuration:\n        {\n         "mcpServers": {\n            "memory": {\n            "command": "npx",\n            "args": ["-y", "@modelcontextprotocol/server-memory"]\n            },\n            "filesystem": {\n                "command": "npx",\n                "args": ["-y", "@modelcontextprotocol/server-filesystem", "data/allowed"]\n            }\n         }\n        }\n        '
 
         # Check if the top-level key "mcpServers" exists and its value is a dictionary
         if not isinstance(config, dict) or 'mcpServers' not in config or not isinstance(config['mcpServers'], dict):

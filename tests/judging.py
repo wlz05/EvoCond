@@ -6,7 +6,7 @@ import ast
 from hashlib import sha256
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -162,7 +162,12 @@ class JudgeTests(unittest.TestCase):
 
     def test_manifest_paths_are_portable_but_may_reference_a_parent_directory(self):
         spec = self.write_json('input.json', {})
-        for name in ('/root/input.json', 'C:/data/input.json', 'C:input.json', 'data\\input.json'):
+        for name in (
+            PurePosixPath('/', 'root', 'input.json').as_posix(),
+            PureWindowsPath('C:', '/', 'data', 'input.json').as_posix(),
+            'C:input.json',
+            'data\\input.json',
+        ):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'portable relative'):
                 judge._source(self.root, {**spec, 'path': name})
         nested = self.root/'manifests'

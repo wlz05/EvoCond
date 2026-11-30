@@ -4,7 +4,7 @@
 from copy import deepcopy
 import importlib.util
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -240,7 +240,12 @@ class DatasetPrepareTests(unittest.TestCase):
 
     def test_manifest_rejects_machine_specific_absolute_source_paths(self):
         source = self.source('train', 'train')
-        for path in (str((self.root/source['path']).resolve()), '/root/train.jsonl', 'C:/data/train.jsonl', 'data\\train.jsonl'):
+        for path in (
+            str((self.root/source['path']).resolve()),
+            PurePosixPath('/', 'root', 'train.jsonl').as_posix(),
+            PureWindowsPath('C:', '/', 'data', 'train.jsonl').as_posix(),
+            'data\\train.jsonl',
+        ):
             self.manifest_file([{**source, 'path': path}])
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, 'relative paths'):
                 datasets.read_manifest(self.manifest)
@@ -303,7 +308,10 @@ class DatasetPrepareTests(unittest.TestCase):
         moved = self.root/'moved'
         self.output.rename(moved)
         self.assertIn('train', datasets.prepared({'train': moved/'train.parquet'}, mode='adapted_upstream'))
-        for previous in ('/legacy/server/train.parquet', 'D:/legacy/train.parquet'):
+        for previous in (
+            PurePosixPath('/', 'legacy', 'server', 'train.parquet').as_posix(),
+            PureWindowsPath('D:', '/', 'legacy', 'train.parquet').as_posix(),
+        ):
             report['outputs']['train']['path'] = previous
             (moved/'dataset_audit.json').write_text(json.dumps(report), encoding='utf-8')
             self.assertIn('train', datasets.prepared({'train': moved/'train.parquet'}, mode='adapted_upstream'))

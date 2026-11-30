@@ -13,11 +13,11 @@ class RayEnvironmentTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("tested_searl_ray_constants", path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        values = {"SEARL_DYNAMIC_REGISTRY": "/new-arm/runtime/registry.json",
-                  "SEARL_ISOLATION_CONFIG": "/inspected/config.json",
-                  "SEARL_ISOLATION_RECEIPT": "/inspected/receipt.json",
+        values = {"SEARL_DYNAMIC_REGISTRY": "new-arm/runtime/registry.json",
+                  "SEARL_ISOLATION_CONFIG": "inspected/config.json",
+                  "SEARL_ISOLATION_RECEIPT": "inspected/receipt.json",
                   "SEARL_SEARCH_URL": "http://127.0.0.1:5003/retrieve",
-                  "RL_FACTORY_EMBEDDING_MODEL": "/encoder", "PRIVATE_SECRET": "must-not-forward"}
+                  "RL_FACTORY_EMBEDDING_MODEL": "encoder", "PRIVATE_SECRET": "must-not-forward"}
         with patch.dict(os.environ, values, clear=True):
             env = module.get_ppo_ray_runtime_env()["env_vars"]
         for key, value in values.items():

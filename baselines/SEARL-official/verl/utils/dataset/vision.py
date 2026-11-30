@@ -33,7 +33,7 @@ def process_image(image: dict | Image.Image) -> Image.Image:
 
     return fetch_image(image)
 
-VIDEO_FORMAT_HELP = 'Currently, we only support the video formats introduced in qwen2-vl.\nRefer to https://github.com/QwenLM/Qwen2.5-VL?tab=readme-ov-file#using---transformers-to-chat.\n\neg.\n{\n    "type": "video",\n    "video": [\n        "file:///path/to/frame1.jpg",\n        "file:///path/to/frame2.jpg"\n    ]\n}\n\n{\n    "type": "video",\n    "video": "file:///path/to/video.mp4"\n}\n# Defaults to fps=2, min_frames=4, max_frames=768\n\n{\n    "type": "video",\n    "video": "file:///path/to/video.mp4",\n    "fps": 2,\n    "min_frames": 1,\n    "max_frames": 32\n}\n'
+VIDEO_FORMAT_HELP = 'Currently, we only support the video formats introduced in qwen2-vl.\nRefer to https://github.com/QwenLM/Qwen2.5-VL?tab=readme-ov-file#using---transformers-to-chat.\n\neg.\n{\n    "type": "video",\n    "video": [\n        "data/frame1.jpg",\n        "data/frame2.jpg"\n    ]\n}\n\n{\n    "type": "video",\n    "video": "data/video.mp4"\n}\n# Defaults to fps=2, min_frames=4, max_frames=768\n\n{\n    "type": "video",\n    "video": "data/video.mp4",\n    "fps": 2,\n    "min_frames": 1,\n    "max_frames": 32\n}\n'
 
 def process_video(
     video: dict,
