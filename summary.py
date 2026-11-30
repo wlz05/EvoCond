@@ -142,6 +142,10 @@ def aggregate(path):
     if {'evocond', 'references', 'dataflow'} <= set(output):
         cells = ('evocond', 'references', 'dataflow')
         weights = dict(memory_at_fixed_interface=(0, -1, 1), dataflow_vs_legacy=(-1, 0, 1))
+        if 'explicit' in output:
+            cells += ('explicit',)
+            weights = {name: (*coefficients, 0) for name, coefficients in weights.items()}
+            weights['literal_bootstrap_vs_explicit'] = (0, 0, 1, -1)
         result['operand_comparison'] = dict(metric='pass_at_one_accuracy_difference', unit='fraction',
             cells=list(cells), seed_unit='independent_training_run',
             coefficients={name: dict(zip(cells, values)) for name, values in weights.items()},

@@ -10,17 +10,20 @@ The original ordering experiments achieve state-of-the-art pass@1 performance in
 
 A successful run can establish where a tool argument came from. Its chronological order also includes incidental actions. If a lookup produces an ID, an unrelated check runs, and a final tool consumes the ID, the reusable relation connects the lookup result directly to the final tool's argument. The same relation survives moving the unrelated check.
 
-The `dataflow` recipe saves a link from a versioned output field to a versioned required argument whenever a successful training episode contains an explicit, verified transfer. At execution, it presents the semantic tool list and looks up these links against results already available in the current episode. A hint contains a current call reference and a JSON Pointer. When a required field has conflicting candidate values, it receives no hint. The actor chooses the action and may use the reference through the standard argument resolver.
+The same executed argument can be written as a literal or an explicit reference. EvoCond uses both forms to learn links from versioned output fields to versioned required arguments. An explicit transfer must pass the ledger checks. A literal seeds a link only when its exact value matches one prior output field and the same field-to-argument relation matches different values on two distinct successful training questions in the publication window. This recovers a possible way to supply the argument. The rule stores field paths and tool versions. Task IDs and value hashes used for corroboration are discarded at the barrier.
 
-This recipe uses the data dependency to supply an operand. [GTool](https://proceedings.iclr.cc/paper_files/paper/2026/hash/715cf37ace0cb884530ab593eea6a50c-Abstract-Conference.html) uses dependencies to plan tool sequences and [ToolGraph](https://arxiv.org/html/2611.20569) uses them to score candidate actions. The dataflow path has no structural reranker, teacher fitting, or additional policy-drift scoring pass. Its bank is written from training only at the standard publication barrier.
+At execution, the actor sees the semantic tool list and optional references into its current results. A hint contains a current call ID and JSON Pointer. When a required field has conflicting candidate values, it receives no hint. The argument resolver dereferences a selected hint and applies the ordinary input checks.
+
+Ordinary binding resolves a source the caller has already specified. EvoCond learns where to suggest looking for that source. GTool uses dependencies to plan tool sequences. ToolGraph compiles a catalog-level dependency graph and uses it to score candidate actions, with its LLM estimator reading concrete arguments. EvoCond uses execution receipts to suggest a live operand while keeping the semantic ordering. Its bank is written from training only at the standard publication barrier. [GTool](https://proceedings.iclr.cc/paper_files/paper/2026/hash/715cf37ace0cb884530ab593eea6a50c-Abstract-Conference.html) · [ToolGraph](https://arxiv.org/html/2611.20569)
 
 | Condition | What the actor receives |
 |---|---|
 | `evocond` | The original relation-ordering policy |
 | `references` | Semantic tools and the explicit reference syntax |
-| `dataflow` | The same semantic tools and syntax, plus live operand hints |
+| `explicit` | The same interface with hints learned from explicit transfers |
+| `dataflow` | The same hints with additional links seeded from corroborated literals |
 
-Run the existing `configs`, `prepare`, `train`, and `evaluate` stages of [run.py](run.py) with `--suite dataflow` on a fresh study root. Use the same starting weights and splits for the three conditions. The dataflow bank starts empty and learns links during training. Episode outcomes record hints offered, successful references, and references matching a hint from the decision that produced the call. [summary.py](summary.py) compares dataflow with both controls across seeds.
+Run the existing `configs`, `prepare`, `train`, and `evaluate` stages with `--suite dataflow` on a fresh study root. Start every condition from the same weights and splits. Phase reports distinguish literal candidates, new links seeded from literals, and explicit links. Episode outcomes record hints offered, successful references, and references matching a hint from the decision that produced the call. The summary reports the cold-start comparison between `dataflow` and `explicit` across seeds. [run.py](run.py) · [summary.py](summary.py)
 
 ## Architecture
 

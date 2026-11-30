@@ -93,6 +93,34 @@ class StageTests(unittest.TestCase):
         self.runtime.finish(episode, task_success=True)
         self.runtime.release_completed()
         self.assertEqual(dynamic.digest(dispatcher.registry), before)
+
+    def test_operand_bank_seeds_from_literals_across_two_batches_without_explicit_references(self):
+        for variant in ('dataflow', 'explicit'):
+            with self.subTest(variant=variant):
+                root = self.runtime.root/variant
+                root.mkdir()
+                config = dict(self.config, root=str(root), registry_path=str(root/'registry.json'),
+                    contextual=dict(self.config['contextual'], variant=variant, frozen_batches=2))
+                dispatcher = dispatcher_class()(config['registry_path'], Backend(), initial_registry=self.dispatcher.registry)
+                runtime = Runtime(config, dispatcher, encoder=Encoder())
+                source, target = (dispatcher.registry['aliases'][name] for name in ('add', 'format'))
+                for phase, value in enumerate((17, 42)):
+                    question = f'Compute and format a value for question {phase}'
+                    for _ in range(2):
+                        episode = runtime.begin(question, PLAN, split='train')
+                        runtime.observe(episode, 'add', {'value': value}, version=source, success=True)
+                        runtime.observe(episode, 'format', value+1, version=target, success=True,
+                            arguments={'x': value, 'y': 1})
+                        runtime.finish(episode, task_success=True)
+                    runtime.release_completed()
+                    if phase == 0:
+                        self.assertEqual(dispatcher.registry['operands']['targets'], {})
+                expected = {target: [[source, '/value', 'x']]} if variant == 'dataflow' else {}
+                self.assertEqual(dispatcher.registry['operands']['targets'], expected)
+                report = json.loads((root/'phases/phase1.json').read_text(encoding='utf-8'))
+                self.assertEqual(report['operand_memory']['references'], 0)
+                self.assertEqual(report['operand_memory']['new_literal_links'], int(variant == 'dataflow'))
+                self.assertEqual(runtime.engine.operand_window, (set(), {}))
     def test_evaluation_never_mutates_training_bank(self):
         before = dynamic.digest(self.dispatcher.registry)
         episode = self.runtime.begin('unseen', PLAN, split='test')

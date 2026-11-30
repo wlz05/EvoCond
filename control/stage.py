@@ -12,7 +12,8 @@ from control import bandit, drift, dynamic, evidence, fatigue, mixing as fusion,
 from control.context import embedding
 from control.context import visible
 FORMAT = 'evocond_contextual_stage_v6'
-OPERAND_MODES = ('references', 'dataflow')
+BINDING_MODES = ('explicit', 'dataflow')
+OPERAND_MODES = ('references', *BINDING_MODES)
 DEFAULTS = dict(recall=12, top_k=3, neighbors=8, horizon=128, limit=64, bandwidth=1.0, decay=1.0,
                 shrinkage=1.0, epsilon=.2, rollouts=8, seed=42, variant='full', horizon_steps=7,
                 penalty=.1, reference=100.0, actor_input_price=.001, actor_output_price=.002,
@@ -71,11 +72,12 @@ class Engine:
         self.runtime = runtime
         self.options = settings(runtime.config['contextual'])
         self.operand_mode = self.options['variant'] in OPERAND_MODES
+        self.operand_memory = self.options['variant'] in BINDING_MODES
         self.encoder, self.encoder_id = runtime.encoder, runtime.config['encoder_id']
         self.phase, self.groups, self.logs = 0, {}, []
         registry = identity.attach(runtime.dispatcher.registry)
         registry.setdefault('relations', relations.new(**{key: self.options[key] for key in ('horizon', 'limit', 'bandwidth', 'decay', 'shrinkage')}))
-        if self.options['variant'] == 'dataflow':
+        if self.operand_memory:
             registry.setdefault('operands', dict(format=evidence.BINDINGS, targets={}))
         runtime.dispatcher.replace_registry(registry, expected_sha256=dynamic.digest(runtime.dispatcher.registry))
         self.alignment = identity.initialize(registry, self.encoder, self.encoder_id)
@@ -90,6 +92,7 @@ class Engine:
         self.actor_updates = []
         self.used_holdout = []
         self.pending_registry = None
+        self.operand_window = (set(), {})
         self.actor = runtime.policy_hash
         self.freeze()
     def freeze(self):
@@ -294,7 +297,7 @@ class Engine:
         if self.operand_mode:
             output['note'] = evidence.REFERENCE_NOTE
             output['operand_hints'] = evidence.operands(self.registry['operands'], registry['semantic'],
-                output['schemas'], context['calls']) if self.options['variant'] == 'dataflow' else []
+                output['schemas'], context['calls']) if self.operand_memory else []
             if output['operand_hints']:
                 hints = json.dumps(output['operand_hints'], separators=(',', ':')).replace('<', '\\u003c').replace('>', '\\u003e')
                 output['note'] += (' Optional argument references from this episode. Use a reference only if its value '
@@ -376,6 +379,7 @@ class Engine:
         if any(len(rows) != self.options['rollouts'] for rows in groups.values()):
             raise ValueError('Publish only after all G original rollouts per question finish')
         registry = deepcopy(self.pending_registry if self.pending_registry is not None else self.registry)
+        explicit, witnesses = set(self.operand_window[0]), dict(self.operand_window[1])
         for base, rows in sorted(groups.items()):
             for row in sorted(rows, key=lambda row: row['ordinal']):
                 private = row['dispatcher'].registry
@@ -390,10 +394,13 @@ class Engine:
                 for pair in identity.catalogue(private)['compatibility']:
                     registry = identity.link(registry, pair['source'], pair['target'], pair['receipt'])
             if self.operand_mode:
-                if self.options['variant'] == 'dataflow':
-                    links = [link for row in rows if row['terminal_success'] for link in
-                        evidence.operand_links(row['calls'], row['dispatcher'].registry['semantic'])]
-                    registry['operands'] = evidence.remember_operands(registry['operands'], links, self.options['limit'])
+                if self.operand_memory:
+                    for row in rows:
+                        if row['terminal_success']:
+                            links, candidates = evidence.operand_observations(row['calls'],
+                                row['dispatcher'].registry['semantic'], infer=self.options['variant'] == 'dataflow')
+                            explicit.update(links)
+                            evidence.collect_operands(witnesses, candidates, base)
                 continue
             events = [deepcopy(event) for row in rows for event in row['pending_relations']]
             store = identity.catalogue(registry)
@@ -410,6 +417,15 @@ class Engine:
         expected = dynamic.digest(self.runtime.dispatcher.registry)
         if expected != dynamic.digest(self.registry):
             raise ValueError('Shared bank mutated while its phase was frozen')
+        boundary = windows.barrier(self.phase+1, self.runtime.config.get('epoch_batches'), self.options['frozen_batches'])
+        seeded = set()
+        if boundary and self.operand_memory:
+            known = {(target, *link) for target, links in registry['operands']['targets'].items() for link in links}
+            seeded = {link for link, support in witnesses.items() if support is None} - explicit - known
+            memory = evidence.remember_operands(registry['operands'], seeded, self.options['limit'])
+            registry['operands'] = evidence.remember_operands(memory, explicit, self.options['limit'])
+            retained = {(target, *link) for target, links in registry['operands']['targets'].items() for link in links}
+            seeded.intersection_update(retained)
         labels = [row for row in self.logs if row['snapshot'] == self.snapshot]
         report = dict(format=FORMAT, phase=self.phase, snapshot=self.snapshot, base_questions=len(groups), adoption_protocol=bandit.PROTOCOL,
             original_rollouts=len(training), interventions=sum(row['interventions'] for row in labels), base_observations=len(labels), extra_rollouts=0,
@@ -427,7 +443,6 @@ class Engine:
             tool_seconds=sum(row['quantities']['seconds'] for row in receipts if row['kind'] == 'tools'),
             actor_input_tokens=sum(row['quantities']['input_tokens'] for row in receipts if row['kind'] == 'actor'),
             actor_output_tokens=sum(row['quantities']['output_tokens'] for row in receipts if row['kind'] == 'actor'))
-        boundary = windows.barrier(self.phase+1, self.runtime.config.get('epoch_batches'), self.options['frozen_batches'])
         fit_geometry = boundary and not self.operand_mode and self.options['variant'] not in ('simple', 'raw')
         next_metric = metric.fit(self.metric, registry['relations'], version_compatible=lambda a, b: identity.eligible(registry, a, b)) if fit_geometry else deepcopy(self.metric)
         next_teacher = deepcopy(self.teacher)
@@ -469,6 +484,8 @@ class Engine:
             if not boundary:
                 report['window_role'] = 'frozen_bank_until_barrier'
             report['operand_memory'] = dict(links=sum(map(len, registry.get('operands', {}).get('targets', {}).values())),
+                explicit_window_links=len(explicit), literal_window_candidates=len(witnesses),
+                new_literal_links=len(seeded),
                 offered=sum(row['operand_counts']['offered'] for row in training),
                 references=sum(row['operand_counts']['references'] for row in training),
                 matched_hints=sum(row['operand_counts']['matched_hints'] for row in training))
@@ -482,8 +499,10 @@ class Engine:
         if boundary:
             self.runtime.dispatcher.replace_registry(registry, expected_sha256=expected)
             self.pending_registry = None
+            self.operand_window = (set(), {})
         else:
             self.pending_registry = registry
+            self.operand_window = (explicit, witnesses)
         self.metric, self.teacher, self.alignment = next_metric, next_teacher, next_alignment
         self.teacher_bottom = next_teacher_bottom
         self.whole = next_whole
@@ -544,6 +563,7 @@ class Engine:
         self.metric, self.used_holdout = deepcopy(state['metric']), deepcopy(state['used_holdout'])
         self.actor_updates = deepcopy(state['actor_updates'])
         self.pending_registry = None
+        self.operand_window = (set(), {})
         self.groups, self.logs = {}, []
         self.freeze()
         if self.snapshot != state['snapshot']:

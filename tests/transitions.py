@@ -5,7 +5,8 @@
 from copy import deepcopy
 import unittest
 from control.isolation import ModelToolInputError, canonical_hash
-from control.evidence import (BINDINGS, REFERENCE, call_record, operand_links, operands, reference_parameters,
+from control.evidence import (BINDINGS, REFERENCE, call_record, collect_operands,
+    operand_observations, operands, reference_parameters,
     remember_operands, resolve_arguments, transition_feedback, validate_operands, validate_record)
 def reference(call_id="call1", path="/value"):
     return {REFERENCE: {"call_id": call_id, "path": path}}
@@ -101,13 +102,13 @@ class TransitionTests(unittest.TestCase):
         unrelated = call_record('other', 'unrelated', None, True, {}, {'value': 7})
         args, bindings = resolve_arguments({'x': reference()}, [first, unrelated])
         target = call_record('target', 'consumer', 'b'*64, True, args, 14, bindings)
-        links = operand_links([first, unrelated, target], tools)
-        self.assertEqual(links, operand_links([first, target], tools))
+        links, _ = operand_observations([first, unrelated, target], tools)
+        self.assertEqual(links, operand_observations([first, target], tools)[0])
         memory = remember_operands(dict(format=BINDINGS, targets={}), links, 4)
         validate_operands(memory, tools)
         self.assertEqual(memory['targets'], {'b'*64: [['a'*64, '/value', 'x']]})
         literal = call_record('target', 'consumer', 'b'*64, True, args, 14)
-        self.assertEqual(operand_links([first, literal], tools), [])
+        self.assertEqual(operand_observations([first, literal], tools), ([], []))
         live = call_record('live', 'producer', 'a'*64, True, {}, {'value': 91})
         visible = [dict(name='consumer_alias', tool_version='b'*64)]
         hints = operands(memory, tools, visible, [live])
@@ -118,6 +119,33 @@ class TransitionTests(unittest.TestCase):
         self.assertEqual(operands(memory, tools, visible, [first, live]), [])
         wrong = call_record('wrong', 'producer', 'a'*64, True, {}, {'value': True})
         self.assertEqual(operands(memory, tools, visible, [wrong]), [])
+
+    def test_literals_need_independent_questions_and_distinct_values(self):
+        tools = {'a'*64: {}, 'b'*64: dict(name='consumer', code='def consumer(x: int):\n    return x')}
+        def observation(value, producer=None):
+            first = producer if producer is not None else source(result={'value': value})
+            target = call_record('target', 'consumer', 'b'*64, True, {'x': value}, None)
+            direct, candidates = operand_observations([first, target], tools, infer=True)
+            self.assertEqual(direct, [])
+            return candidates
+        first, second = observation(17), observation(42)
+        link = ('b'*64, 'a'*64, '/value', 'x')
+        self.assertEqual([item[0] for item in first], [link])
+        for base, last in (('q1', second), ('q2', first)):
+            window = {}
+            collect_operands(window, first, 'q1')
+            collect_operands(window, last, base)
+            self.assertIsNotNone(window[link])
+        window = {}
+        collect_operands(window, first, 'q1')
+        collect_operands(window, second, 'q1')
+        collect_operands(window, first, 'q2')
+        self.assertIsNone(window[link])
+        self.assertEqual(observation(17, source(result={'primary': 17, 'backup': 17})), [])
+        self.assertEqual(observation(17, source(result={'ranked': [17]})), [])
+        self.assertEqual(observation(True), [])
+        late = call_record('target', 'consumer', 'b'*64, True, {'x': 17}, None)
+        self.assertEqual(operand_observations([late, source(result={'value': 17})], tools, infer=True), ([], []))
 if __name__ == "__main__":
     unittest.main()
 

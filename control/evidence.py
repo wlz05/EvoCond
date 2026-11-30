@@ -142,30 +142,69 @@ def transition_feedback(source, target):
     return "unknown"
 def _fits(value, schema):
     return bool(schema.get('type')) and not any(_schema_check(value, schema))
-def operand_links(ledger, tools):
-    'Extract versioned field links from prior calls in a successful training episode.'
+def _literal(value):
+    return type(value) in (int, float) or isinstance(value, str) and bool(value.strip())
+def _fields(value, path=''):
+    if len(path) > 1024:
+        return
+    if _literal(value):
+        yield path, canonical_hash(value)
+    elif isinstance(value, dict):
+        for field, child in value.items():
+            yield from _fields(child, path+'/'+_escape(field))
+def operand_observations(ledger, tools, *, infer=False):
+    'Read explicit transfers and unique literal candidates from a successful episode.'
     known, contracts, links = {}, {}, set()
+    available, candidates = {}, set()
     for target in ledger:
         validate_record(target)
         if target['call_id'] in known:
             raise ValueError('Duplicate operand call identity')
         version = target['tool_version']
-        if target['success'] and version in tools and target['bindings']:
+        if target['success'] and version in tools and (target['bindings'] or available):
             if version not in contracts:
                 spec = tools[version]
                 contracts[version] = function_schema(spec['code'], spec['name'])
             schema = contracts[version]
+            referenced = set()
             for binding in target['bindings']:
                 source = known.get(binding['source_call_id'])
                 if source is None or not source['success'] or not source['result_available']:
                     raise ValueError('Operand binding must refer to an earlier available call')
                 value = _witness(source, target, binding)
+                referenced.add(binding['target_path'])
                 field = binding['target_path'].removeprefix('/')
                 if (source['tool_version'] in tools and field in schema['required']
                         and len(field) <= 128 and _fits(value, schema['properties'][field])):
                     links.add((version, source['tool_version'], binding['source_path'], field))
+            if infer:
+                for field in schema['required']:
+                    value = target['arguments'].get(field)
+                    if len(field) > 128 or '/'+_escape(field) in referenced or not _literal(value):
+                        continue
+                    if not _fits(value, schema['properties'][field]):
+                        continue
+                    value_hash = canonical_hash(value)
+                    sources = available.get(value_hash, ())
+                    if len(sources) == 1:
+                        source, path = next(iter(sources))
+                        candidates.add(((version, source, path, field), value_hash))
         known[target['call_id']] = target
-    return sorted(links)
+        if infer and target['success'] and target['result_available'] and version in tools:
+            for path, value_hash in _fields(target['result']):
+                available.setdefault(value_hash, set()).add((version, path))
+    return sorted(links), sorted(candidates)
+def collect_operands(window, candidates, base):
+    'Retain only enough within-window evidence to establish independent value variation.'
+    for link, value in candidates:
+        seen = window.get(link, ())
+        if seen is None or (base, value) in seen:
+            continue
+        if any(base != prior_base and value != prior_value for prior_base, prior_value in seen):
+            window[link] = None
+        elif len(seen) < 2:
+            # Two unmatched witnesses share a base or a value and cover future comparisons.
+            window[link] = (*seen, (base, value))
 def validate_operands(memory, tools):
     if not isinstance(memory, dict) or memory.get('format') != BINDINGS or not isinstance(memory.get('targets'), dict):
         raise ValueError('Malformed operand memory')
