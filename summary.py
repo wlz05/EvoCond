@@ -139,6 +139,13 @@ def aggregate(path):
         result['conditional_adoption'] = contrasts(output)
     if {'searl', 'pace', 'evocond'} <= set(output):
         result['system_comparison'] = systems(output)
+    if {'evocond', 'references', 'dataflow'} <= set(output):
+        cells = ('evocond', 'references', 'dataflow')
+        weights = dict(memory_at_fixed_interface=(0, -1, 1), dataflow_vs_legacy=(-1, 0, 1))
+        result['operand_comparison'] = dict(metric='pass_at_one_accuracy_difference', unit='fraction',
+            cells=list(cells), seed_unit='independent_training_run',
+            coefficients={name: dict(zip(cells, values)) for name, values in weights.items()},
+            benchmarks=effects(output, cells, weights))
     return result
 
 def main():

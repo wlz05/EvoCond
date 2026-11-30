@@ -128,6 +128,9 @@ def validate(registry: dict) -> None:
     nodes, edges = structure.get("nodes"), structure.get("edges")
     if not isinstance(nodes, dict) or not isinstance(edges, dict) or set(semantic) != set(nodes):
         raise ValueError("Semantic and structural nodes are not version-aligned")
+    if 'operands' in registry:
+        from control.evidence import validate_operands
+        validate_operands(registry['operands'], semantic)
     for version, item in semantic.items():
         if not isinstance(item, dict) or not isinstance(nodes[version], dict):
             raise ValueError("Malformed versioned tool")

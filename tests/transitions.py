@@ -5,8 +5,8 @@
 from copy import deepcopy
 import unittest
 from control.isolation import ModelToolInputError, canonical_hash
-from control.evidence import (REFERENCE, call_record, reference_parameters,
-                                               resolve_arguments, transition_feedback, validate_record)
+from control.evidence import (BINDINGS, REFERENCE, call_record, operand_links, operands, reference_parameters,
+    remember_operands, resolve_arguments, transition_feedback, validate_operands, validate_record)
 def reference(call_id="call1", path="/value"):
     return {REFERENCE: {"call_id": call_id, "path": path}}
 def source(**kwargs):
@@ -95,6 +95,29 @@ class TransitionTests(unittest.TestCase):
         self.assertEqual(schema["properties"]["x"], {"type": "integer"})
         self.assertEqual(advertised["properties"]["x"]["anyOf"][0], {"type": "integer"})
         self.assertIn(REFERENCE, advertised["properties"]["x"]["anyOf"][1]["properties"])
+    def test_operand_link_survives_an_intervening_call_and_uses_the_live_value(self):
+        tools = {'a'*64: {}, 'b'*64: dict(name='consumer', code='def consumer(x: int):\n    return x')}
+        first = source()
+        unrelated = call_record('other', 'unrelated', None, True, {}, {'value': 7})
+        args, bindings = resolve_arguments({'x': reference()}, [first, unrelated])
+        target = call_record('target', 'consumer', 'b'*64, True, args, 14, bindings)
+        links = operand_links([first, unrelated, target], tools)
+        self.assertEqual(links, operand_links([first, target], tools))
+        memory = remember_operands(dict(format=BINDINGS, targets={}), links, 4)
+        validate_operands(memory, tools)
+        self.assertEqual(memory['targets'], {'b'*64: [['a'*64, '/value', 'x']]})
+        literal = call_record('target', 'consumer', 'b'*64, True, args, 14)
+        self.assertEqual(operand_links([first, literal], tools), [])
+        live = call_record('live', 'producer', 'a'*64, True, {}, {'value': 91})
+        visible = [dict(name='consumer_alias', tool_version='b'*64)]
+        hints = operands(memory, tools, visible, [live])
+        self.assertEqual(hints, [dict(tool='consumer_alias', argument='x', value=reference('live'))])
+        self.assertEqual(resolve_arguments({'x': hints[0]['value']}, [live])[0]['x'], 91)
+        self.assertEqual(operands(memory, tools, visible, []), [])
+        self.assertEqual(operands(memory, tools, [], [live]), [])
+        self.assertEqual(operands(memory, tools, visible, [first, live]), [])
+        wrong = call_record('wrong', 'producer', 'a'*64, True, {}, {'value': True})
+        self.assertEqual(operands(memory, tools, visible, [wrong]), [])
 if __name__ == "__main__":
     unittest.main()
 

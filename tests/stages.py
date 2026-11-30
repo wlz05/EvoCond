@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 from control import dynamic, mixing as fusion, identity, relations, stage
 from control.runtime import Runtime
+from control.evidence import REFERENCE, resolve_arguments
 from tests import runtimes as fixtures
 Backend, PLAN, dispatcher_class = fixtures.Backend, fixtures.PLAN, fixtures.dispatcher_class
 class Encoder:
@@ -56,6 +57,42 @@ class StageTests(unittest.TestCase):
         self.execute(episode)
         with self.assertRaises(ValueError):
             self.runtime.release_completed()
+    def test_operand_mode_publishes_only_at_the_barrier_and_preserves_tool_order(self):
+        root = self.runtime.root/'operand'
+        root.mkdir()
+        config = dict(self.config, root=str(root), registry_path=str(root/'registry.json'),
+            contextual=dict(self.config['contextual'], variant='dataflow', top_k=4))
+        dispatcher = dispatcher_class()(config['registry_path'], Backend(), initial_registry=self.dispatcher.registry)
+        self.runtime = Runtime(config, dispatcher, encoder=Encoder())
+        source, target = (dispatcher.registry['aliases'][name] for name in ('add', 'format'))
+        for episode in self.episodes():
+            first = self.runtime.observe(episode, 'add', {'value': 7}, version=source, success=True)
+            argv, links = resolve_arguments({'x': {REFERENCE: {'call_id': first['call_id'], 'path': '/value'}},
+                'y': 1}, [first])
+            self.runtime.observe(episode, 'format', 8, version=target, success=True, arguments=argv, bindings=links)
+            self.runtime.finish(episode, task_success=True)
+        self.assertEqual(dispatcher.registry['operands']['targets'], {})
+        self.runtime.release_completed()
+        self.assertEqual(dispatcher.registry['operands']['targets'], {target: [[source, '/value', 'x']]})
+        self.assertFalse(dispatcher.registry['relations']['edges'])
+        self.assertFalse(self.runtime.schedule()['measure_actor_drift'])
+        before = dynamic.digest(dispatcher.registry)
+        episode = self.runtime.begin('sum and format again', PLAN, split='validation')
+        initial = self.runtime.select(episode)
+        self.assertEqual(initial['operand_hints'], [])
+        self.runtime.assistant(episode, 'Fetch the value')
+        first = self.runtime.observe(episode, 'add', {'value': 91}, version=source, success=True)
+        next_turn = self.runtime.select(episode)
+        self.assertEqual(next_turn['payload_hash'], next_turn['semantic_payload_hash'])
+        hint, = next_turn['operand_hints']
+        self.assertEqual(hint['value'][REFERENCE]['call_id'], first['call_id'])
+        self.runtime.assistant(episode, 'Use the value')
+        argv, links = resolve_arguments({'x': hint['value'], 'y': 1}, [first])
+        self.runtime.observe(episode, 'format', 92, version=target, success=True, arguments=argv, bindings=links)
+        self.assertEqual(self.runtime.context(episode)['operand_counts'], dict(offered=1, references=1, matched_hints=1))
+        self.runtime.finish(episode, task_success=True)
+        self.runtime.release_completed()
+        self.assertEqual(dynamic.digest(dispatcher.registry), before)
     def test_evaluation_never_mutates_training_bank(self):
         before = dynamic.digest(self.dispatcher.registry)
         episode = self.runtime.begin('unseen', PLAN, split='test')

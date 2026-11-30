@@ -390,6 +390,9 @@ def search_protocol(path, cell, frozen, root, arm, workspace):
     config = frozen['config']
     if config.get('contextual') is None or config.get('design', {}).get('native'):
         raise ValueError('Search probes require a paired contextual rollout')
+    from control.stage import OPERAND_MODES
+    if config['contextual']['variant'] in OPERAND_MODES:
+        raise ValueError('The search order probe requires a structural ordering condition')
     if spec['endpoint'] != config['search_url'] or spec['budget'] > config['budget']['max_turns']:
         raise ValueError('Use the declared retrieval service and a call budget within the rollout horizon')
     questions = (validate_official_row(row) for row in rows(Path(config['datasets']['validation'])))

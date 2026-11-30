@@ -86,6 +86,16 @@ class StudyTests(unittest.TestCase):
             self.assertNotIn('contextual', pace)
             self.assertEqual(full['contextual']['variant'], 'full')
             self.assertEqual([value['design']['actor_batches'] for value in (native, pace, full)], [1, 2, 2])
+
+    def test_dataflow_suite_holds_actor_budget_and_reference_interface_constant(self):
+        values = study.matrix(self.config(), 'dataflow', [42])
+        expected = {'evocond': 'full', 'references': 'references', 'dataflow': 'dataflow'}
+        jobs = study.inventory(values)['jobs']
+        self.assertEqual(len({row['shared_inputs'] for row in jobs.values()}), 1)
+        for condition, variant in expected.items():
+            config = values[f'{condition}/seed42']
+            self.assertEqual(config['design']['actor_batches'], 2)
+            self.assertEqual(config['contextual']['variant'], variant)
             self.assertEqual(len({json.dumps(value['datasets'], sort_keys=True) for value in (native, pace, full)}), 1)
             self.assertEqual({value['model'] for value in (native, pace, full)}, {'assets/models/Qwen3-4B'})
         study.inventory(values)

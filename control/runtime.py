@@ -443,6 +443,9 @@ class Runtime:
         label = match[1].strip().replace('ST_', 'ST') if match else ''
         identities = sorted((context['plan'] or {}).get('tasks', {}), key=len, reverse=True)
         subtask = next((identity for identity in identities if label == identity or label.startswith(identity+':')), None)
+        if 'operand_counts' in context:
+            selection = context['selection_cache'].get(context['assistant_turn'], {})
+            context['operand_counts']['offered'] += len(selection.get('operand_hints', []))
         context.update(assistant_turn=context.get('assistant_turn', 0)+1,
             history=context['history']+[dict(role='assistant', content=response)], last_subtask=subtask)
     def select(self, identity, *, top_k=3):
@@ -650,6 +653,17 @@ class Runtime:
             invocation = dict(name=name, tool_version=version, success=success, subtask=subtask,
                 relation_context=deepcopy(context.get('relation_context')))
             updates.update(plan=plan, invocations=context['invocations']+[invocation], calls=context['calls']+[record])
+            if success and record['bindings'] and 'operand_counts' in context:
+                from control.evidence import REFERENCE
+                counts = dict(context['operand_counts'])
+                selection = context['selection_cache'].get(context['assistant_turn']-1, {})
+                versions = {schema['name']: schema['tool_version'] for schema in selection.get('schemas', [])}
+                candidates = {(versions[hint['tool']], '/'+hint['argument'], ref['call_id'], ref['path'])
+                    for hint in selection.get('operand_hints', []) for ref in [hint['value'][REFERENCE]]}
+                counts['references'] += len(record['bindings'])
+                counts['matched_hints'] += sum((version, link['target_path'], link['source_call_id'], link['source_path'])
+                    in candidates for link in record['bindings'])
+                updates['operand_counts'] = counts
         if recorded is not None:
             audits = list(context['binding_audits'])
             audits[audit_id] = dict(recorded, executed=executed, success=success if executed else None, observation_recorded=True)
@@ -703,6 +717,8 @@ class Runtime:
             bank=dynamic.digest(self.dispatcher.registry), elapsed=time.monotonic()-context['started'],
             variant=self.engine.options['variant'] if self.engine else None)
         outcome['runtime_sha256'] = dynamic.digest(self.config)
+        if 'operand_counts' in context:
+            outcome['operand_usage'] = context['operand_counts']
         with self.lock, (self.root/'outcomes.jsonl').open('a', encoding='utf-8') as stream:
             stream.write(json.dumps(outcome, sort_keys=True, allow_nan=False)+'\n')
         # Append-only evidence survives release_completed(); it does not mutate memory.

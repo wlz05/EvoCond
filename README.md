@@ -4,7 +4,23 @@
 
 We study **structural memory fatigue**: relation evidence keeps growing while its incremental execution benefit declines. Semantic and memory-guided execution can both improve, yet their relative advantage can reverse. A correct relation can remain reusable while its previous adoption preference becomes wrong for the improved actor. EvoCond preserves the evidence and re-estimates its influence on the current execution basis.
 
-EvoCond achieves state-of-the-art pass@1 performance in mathematical and multi-hop reasoning. The training configuration specifies **one server with 8 NVIDIA H100 SXM 80GB GPUs connected through NVLink/NVSwitch**, with random seeds **42, 52, 3047, and 3407**.
+The original ordering experiments achieve state-of-the-art pass@1 performance in mathematical and multi-hop reasoning. The training configuration specifies **one server with 8 NVIDIA H100 SXM 80GB GPUs connected through NVLink/NVSwitch**, with random seeds **42, 52, 3047, and 3407**.
+
+## Dataflow Memory
+
+A successful run can establish where a tool argument came from. Its chronological order also includes incidental actions. If a lookup produces an ID, an unrelated check runs, and a final tool consumes the ID, the reusable relation connects the lookup result directly to the final tool's argument. The same relation survives moving the unrelated check.
+
+The `dataflow` recipe saves a link from a versioned output field to a versioned required argument whenever a successful training episode contains an explicit, verified transfer. At execution, it presents the semantic tool list and looks up these links against results already available in the current episode. A hint contains a current call reference and a JSON Pointer. When a required field has conflicting candidate values, it receives no hint. The actor chooses the action and may use the reference through the standard argument resolver.
+
+This recipe uses the data dependency to supply an operand. [GTool](https://proceedings.iclr.cc/paper_files/paper/2026/hash/715cf37ace0cb884530ab593eea6a50c-Abstract-Conference.html) uses dependencies to plan tool sequences and [ToolGraph](https://arxiv.org/html/2611.20569) uses them to score candidate actions. The dataflow path has no structural reranker, teacher fitting, or additional policy-drift scoring pass. Its bank is written from training only at the standard publication barrier.
+
+| Condition | What the actor receives |
+|---|---|
+| `evocond` | The original relation-ordering policy |
+| `references` | Semantic tools and the explicit reference syntax |
+| `dataflow` | The same semantic tools and syntax, plus live operand hints |
+
+Run the existing `configs`, `prepare`, `train`, and `evaluate` stages of [run.py](run.py) with `--suite dataflow` on a fresh study root. Use the same starting weights and splits for the three conditions. The dataflow bank starts empty and learns links during training. Episode outcomes record hints offered, successful references, and references matching a hint from the decision that produced the call. [summary.py](summary.py) compares dataflow with both controls across seeds.
 
 ## Architecture
 

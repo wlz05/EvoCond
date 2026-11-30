@@ -1738,7 +1738,7 @@ class RayPPOTrainer:
                         method_actor = self._method_actor()
                         if method_actor is not None:
                             policy_drift = None
-                            if schedule is not None:
+                            if schedule is not None and schedule.get('measure_actor_drift', True):
                                 from control.drift import estimate, FORMAT
                                 started = time.monotonic()
                                 current = self.actor_rollout_wg.compute_log_prob(update_batch)

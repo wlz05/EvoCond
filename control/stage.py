@@ -8,10 +8,11 @@ import json
 import math
 from pathlib import Path
 import time
-from control import bandit, drift, dynamic, fatigue, mixing as fusion, identity, metric, relations, subtasks, whole, windows
+from control import bandit, drift, dynamic, evidence, fatigue, mixing as fusion, identity, metric, relations, subtasks, whole, windows
 from control.context import embedding
 from control.context import visible
 FORMAT = 'evocond_contextual_stage_v6'
+OPERAND_MODES = ('references', 'dataflow')
 DEFAULTS = dict(recall=12, top_k=3, neighbors=8, horizon=128, limit=64, bandwidth=1.0, decay=1.0,
                 shrinkage=1.0, epsilon=.2, rollouts=8, seed=42, variant='full', horizon_steps=7,
                 penalty=.1, reference=100.0, actor_input_price=.001, actor_output_price=.002,
@@ -34,8 +35,10 @@ def settings(value):
     if any(not bandit.finite(result[key]) for key in numeric):
         raise ValueError('Contextual probabilities, distances and prices must be finite numbers')
     relations.new(**{key: result[key] for key in ('horizon', 'limit', 'bandwidth', 'decay', 'shrinkage')})
-    if not result['top_k'] < result['recall'] or result['variant'] not in fusion.VARIANTS:
+    if not result['top_k'] < result['recall'] or result['variant'] not in (*fusion.VARIANTS, *OPERAND_MODES):
         raise ValueError('Invalid semantic candidate pool or ablation')
+    if result['variant'] in OPERAND_MODES and result['fixed_alpha'] not in (None, 0.0):
+        raise ValueError('Operand modes require semantic presentation order')
     if not 0 < result['epsilon'] <= 1 or not 0 < result['holdout'] < 1 or not 0 < result['beta'] < 1 or not 0 < result['delta_max'] <= 1:
         raise ValueError('Invalid intervention sampling protocol')
     try:
@@ -57,22 +60,26 @@ def settings(value):
     for key in ('penalty', 'reference', 'actor_input_price', 'actor_output_price', 'tool_price', 'retrieval_price'):
         if not math.isfinite(result[key]) or result[key] < 0 or (key == 'reference' and result[key] == 0):
             raise ValueError('Invalid fixed accounting prices')
-    # Reject unrepresentable exploration bounds during configuration.
-    bandit.confidence([], horizon=result['horizon_steps'], penalty=result['penalty'],
-        epsilon=result['epsilon'], beta=allocated_beta, delta_max=result['delta_max'], method=result['confidence_method'])
+    if result['variant'] not in OPERAND_MODES:
+        # Validate exploration bounds before a teacher window starts.
+        bandit.confidence([], horizon=result['horizon_steps'], penalty=result['penalty'],
+            epsilon=result['epsilon'], beta=allocated_beta, delta_max=result['delta_max'], method=result['confidence_method'])
     return result
 class Engine:
     'Publish only complete groups; evaluation never updates the shared bank.'
     def __init__(self, runtime):
         self.runtime = runtime
         self.options = settings(runtime.config['contextual'])
+        self.operand_mode = self.options['variant'] in OPERAND_MODES
         self.encoder, self.encoder_id = runtime.encoder, runtime.config['encoder_id']
         self.phase, self.groups, self.logs = 0, {}, []
         registry = identity.attach(runtime.dispatcher.registry)
         registry.setdefault('relations', relations.new(**{key: self.options[key] for key in ('horizon', 'limit', 'bandwidth', 'decay', 'shrinkage')}))
+        if self.options['variant'] == 'dataflow':
+            registry.setdefault('operands', dict(format=evidence.BINDINGS, targets={}))
         runtime.dispatcher.replace_registry(registry, expected_sha256=dynamic.digest(runtime.dispatcher.registry))
         self.alignment = identity.initialize(registry, self.encoder, self.encoder_id)
-        if self.options['variant'] in ('simple', 'noidentity'):
+        if self.operand_mode or self.options['variant'] in ('simple', 'noidentity'):
             self.alignment.update(frozen=True, objective='fixed_identity_no_alignment_fit')
         else:
             self.alignment = identity.fit(registry, self.encoder, self.alignment, steps=self.options['alignment_steps'])
@@ -106,6 +113,10 @@ class Engine:
             return None
         if self.runtime.contexts or self.pending_registry is not None:
             raise ValueError('Actor alignment requires a completed co-evolution barrier')
+        if self.operand_mode:
+            self.actor = actor
+            self.freeze()
+            return None
         previous, old_teacher = self.actor, dynamic.digest(self.teacher)
         reason, diagnosis = None, None
         try:
@@ -133,6 +144,8 @@ class Engine:
         self.freeze()
         return report
     def begin(self, context):
+        if self.operand_mode:
+            context['operand_counts'] = dict(offered=0, references=0, matched_hints=0)
         base = context['task_id']
         ordinal = self.groups.get(base, 0) if context['split'] == 'train' else 0
         if context['split'] == 'train':
@@ -204,11 +217,13 @@ class Engine:
             raise ValueError('Actual retrieval count exceeds the frozen uniform sampling horizon')
         context['retrieval_index'] += 1
         registry = identity.attach(context['dispatcher'].registry)
-        registry['relations'] = deepcopy(self.registry['relations'])
+        if not self.operand_mode:
+            registry['relations'] = deepcopy(self.registry['relations'])
         view = self.view(context)
         result = fusion.rank(registry, self.encoder, self.alignment, view,
             completed=[row['tool_version'] for row in context['invocations'] if row.get('success') and row.get('tool_version')],
-            recall=self.options['recall'], top_k=self.options['top_k'], neighbors=self.options['neighbors'], variant=self.options['variant'],
+            recall=self.options['recall'], top_k=self.options['top_k'], neighbors=self.options['neighbors'],
+            variant='semantic' if self.operand_mode else self.options['variant'],
             metric=self.metric, identity_shrinkage=self.options['identity_shrinkage'], whole_alignment=self.whole)
         if result['abstention']['active']:
             receipt = dict(event='structural_memory_self_invalidation', task_id=context['task_id'], split=context['split'],
@@ -237,7 +252,7 @@ class Engine:
         model = self.deployed_teacher() if result['edge_support'] and context['phase_snapshot'] == self.snapshot else None
         fixed = self.options['fixed_alpha']
         if self.options['variant'] not in fusion.LEARNED and fixed is None:
-            fixed = 0.0 if self.options['variant'] == 'semantic' else .5
+            fixed = 0.0 if self.operand_mode or self.options['variant'] == 'semantic' else .5
         if not result['edge_support']:
             fixed, marked = 0.0, False
         if probe:
@@ -276,6 +291,14 @@ class Engine:
         output['adoption'].update(applied=model is not None and fixed is None, deployed_teacher_sha256=dynamic.digest(model))
         from control import exposure
         output['exposure'] = exposure.build(result['access'], classes, selected, schemas)
+        if self.operand_mode:
+            output['note'] = evidence.REFERENCE_NOTE
+            output['operand_hints'] = evidence.operands(self.registry['operands'], registry['semantic'],
+                output['schemas'], context['calls']) if self.options['variant'] == 'dataflow' else []
+            if output['operand_hints']:
+                hints = json.dumps(output['operand_hints'], separators=(',', ':')).replace('<', '\\u003c').replace('>', '\\u003e')
+                output['note'] += (' Optional argument references from this episode. Use a reference only if its value '
+                    'fits the current task and argument. ' + hints)
         if probe:
             output['probe_presentation'] = dict(turn=turn, payload_hash=output['payload_hash'],
                 semantic_payload_hash=output['semantic_payload_hash'], candidate_hash=dynamic.digest(result['candidates']),
@@ -286,17 +309,23 @@ class Engine:
             edge_support=output['edge_support'], payload_hash=output['payload_hash'], semantic_payload_hash=output['semantic_payload_hash'], abstention=output['abstention'],
             teacher_depth=bandit.depth(model), metric_geometry=self.metric['geometry_id'], exposure=output['exposure'],
             relation_support=fatigue.support(result), adoption=output['adoption'])
+        if self.operand_mode:
+            telemetry['operand_hints'] = len(output['operand_hints'])
         with (self.runtime.root/'retrievals.jsonl').open('a', encoding='utf-8') as stream:
             stream.write(json.dumps(telemetry, sort_keys=True, allow_nan=False)+'\n')
         self.charge(context, 'retrieval', dict(seconds=time.monotonic()-started))
         context['selection_cache'][turn] = deepcopy(output)
-        context['relation_context'] = dict(features=result['context_features'], context=deepcopy(view), requirements=view['requirements'])
+        if not self.operand_mode:
+            context['relation_context'] = dict(features=result['context_features'], context=deepcopy(view), requirements=view['requirements'])
         return output
     def finish(self, context, success):
         if context['split'] != 'train':
             return
         if type(success) is not bool:
             raise ValueError('Training publication requires actual terminal correctness')
+        if self.operand_mode:
+            context.update(terminal_success=success, pending_relations=[])
+            return
         store = identity.catalogue(context['dispatcher'].registry)
         events = []
         for left, right in zip(context['invocations'], context['invocations'][1:]):
@@ -360,6 +389,12 @@ class Engine:
                 registry = identity.attach(registry)
                 for pair in identity.catalogue(private)['compatibility']:
                     registry = identity.link(registry, pair['source'], pair['target'], pair['receipt'])
+            if self.operand_mode:
+                if self.options['variant'] == 'dataflow':
+                    links = [link for row in rows if row['terminal_success'] for link in
+                        evidence.operand_links(row['calls'], row['dispatcher'].registry['semantic'])]
+                    registry['operands'] = evidence.remember_operands(registry['operands'], links, self.options['limit'])
+                continue
             events = [deepcopy(event) for row in rows for event in row['pending_relations']]
             store = identity.catalogue(registry)
             for row in rows:
@@ -393,7 +428,7 @@ class Engine:
             actor_input_tokens=sum(row['quantities']['input_tokens'] for row in receipts if row['kind'] == 'actor'),
             actor_output_tokens=sum(row['quantities']['output_tokens'] for row in receipts if row['kind'] == 'actor'))
         boundary = windows.barrier(self.phase+1, self.runtime.config.get('epoch_batches'), self.options['frozen_batches'])
-        fit_geometry = boundary and self.options['variant'] not in ('simple', 'raw')
+        fit_geometry = boundary and not self.operand_mode and self.options['variant'] not in ('simple', 'raw')
         next_metric = metric.fit(self.metric, registry['relations'], version_compatible=lambda a, b: identity.eligible(registry, a, b)) if fit_geometry else deepcopy(self.metric)
         next_teacher = deepcopy(self.teacher)
         next_teacher_bottom = self.teacher_bottom
@@ -417,7 +452,9 @@ class Engine:
             alignment_frozen=self.alignment['frozen'], phase_auxiliary_seconds=time.monotonic()-started,
             actor_update_ready=boundary, public_bank_published=boundary, bottom=self.bottom,
             window_role='co_evolution_barrier' if boundary else 'fixed_bottom_teacher_update_then_deployment')
-        next_alignment = identity.fit(registry, self.encoder, self.alignment, steps=self.options['alignment_steps'], fit_ids=groups) if boundary and self.options['variant'] not in ('simple', 'noidentity') else deepcopy(self.alignment)
+        fit_alignment = boundary and not self.operand_mode and self.options['variant'] not in ('simple', 'noidentity')
+        next_alignment = identity.fit(registry, self.encoder, self.alignment, steps=self.options['alignment_steps'],
+            fit_ids=groups) if fit_alignment else deepcopy(self.alignment)
         next_whole = whole.fit(registry, self.encoder, next_alignment, self.whole, next_metric, actor=self.actor,
             neighbors=self.options['neighbors'], recall=self.options['recall'], samples_limit=self.options['whole_samples'],
             steps=self.options['alignment_steps']) if boundary and self.whole is not None else deepcopy(self.whole)
@@ -428,6 +465,13 @@ class Engine:
             metric_json_bytes=len(json.dumps(next_metric, sort_keys=True, allow_nan=False).encode()),
             independent_edge_events=sum(len(row['events']) for row in registry['relations']['edges'].values()),
             reference_rows=len(next_metric['pool']), kind='serialized_size_not_peak_process_memory')
+        if self.operand_mode:
+            if not boundary:
+                report['window_role'] = 'frozen_bank_until_barrier'
+            report['operand_memory'] = dict(links=sum(map(len, registry.get('operands', {}).get('targets', {}).values())),
+                offered=sum(row['operand_counts']['offered'] for row in training),
+                references=sum(row['operand_counts']['references'] for row in training),
+                matched_hints=sum(row['operand_counts']['matched_hints'] for row in training))
         with (self.runtime.root/'interventions.jsonl').open('a', encoding='utf-8') as stream:
             for row in labels:
                 stream.write(json.dumps(row, sort_keys=True, allow_nan=False)+'\n')
@@ -456,7 +500,7 @@ class Engine:
             teacher=deepcopy(self.teacher), teacher_bottom=self.teacher_bottom,
             used_holdout=deepcopy(self.used_holdout), actor_updates=deepcopy(self.actor_updates))
     def schedule(self):
-        return dict(contextual=True, actor_update_ready=self.pending_registry is None,
+        return dict(contextual=True, actor_update_ready=self.pending_registry is None, measure_actor_drift=not self.operand_mode,
             phase=self.phase, frozen_batches=windows.width(self.phase, self.runtime.config.get('epoch_batches'), self.options['frozen_batches']), actor=self.actor,
             actor_drift=deepcopy(self.options['actor_drift']), adoption=self.adoption_status())
     def validate_state(self, state, *, registry_hash=None, actor=None):
