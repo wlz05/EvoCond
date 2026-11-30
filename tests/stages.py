@@ -9,8 +9,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from control import dynamic, mixing as fusion, identity, relations, stage
-from control.runtime import Runtime
-from control.evidence import REFERENCE, resolve_arguments
+from control.runtime import Runtime, task_identity
+from control.evidence import REFERENCE, new_operands, resolve_arguments
 from tests import runtimes as fixtures
 Backend, PLAN, dispatcher_class = fixtures.Backend, fixtures.PLAN, fixtures.dispatcher_class
 class Encoder:
@@ -130,6 +130,58 @@ class StageTests(unittest.TestCase):
                 self.assertEqual(report['operand_memory']['new_literal_proposals'], int(variant == 'dataflow'))
                 self.assertEqual(report['operand_memory']['new_confirmed_links'], 0)
                 self.assertEqual(runtime.engine.operand_window, (set(), {}))
+
+    def test_proposal_exposure_cannot_write_its_own_confirmation(self):
+        root = self.runtime.root/'exposure'
+        root.mkdir()
+        config = dict(self.config, root=str(root), registry_path=str(root/'registry.json'),
+            contextual=dict(self.config['contextual'], variant='dataflow', top_k=4))
+        registry = deepcopy(self.dispatcher.registry)
+        source, target = (registry['aliases'][name] for name in ('add', 'format'))
+        registry['operands'] = new_operands()
+        registry['operands']['proposals'][target] = [[source, '/value', 'x']]
+        dispatcher = dispatcher_class()(config['registry_path'], Backend(), initial_registry=registry)
+        runtime = Runtime(config, dispatcher, encoder=Encoder())
+        questions = {}
+        for index in range(32):
+            question = f'Find and format the value for query {index}'
+            draw = dynamic.digest(['operand_proposals', 42, task_identity(question)])
+            questions.setdefault(draw[0] in '01234567', question)
+        def group(runtime, visible):
+            for ordinal in range(2):
+                episode = runtime.begin(questions[visible], PLAN, split='train')
+                context = runtime.context(episode)
+                self.assertEqual(context['operand_policy'], dict(show_proposals=visible, proposals_in_bank=True,
+                    allow_write=not visible))
+                value = 17+ordinal
+                result = runtime.observe(episode, 'add', {'value': value, 'count': value+20}, version=source, success=True)
+                hints = runtime.select(episode)['operand_hints']
+                self.assertEqual([item['status'] for item in hints], ['proposed'] if visible else [])
+                argument = {REFERENCE: {'call_id': result['call_id'], 'path': '/value'}}
+                if visible and ordinal:
+                    argument = value
+                runtime.assistant(episode, 'Format the value')
+                argv, bindings = resolve_arguments({'x': argument, 'y': value+20}, [result])
+                runtime.observe(episode, 'format', 1, version=target, success=True, arguments=argv, bindings=bindings)
+                runtime.finish(episode, task_success=True)
+        group(runtime, True)
+        runtime.release_completed()
+        bank = dispatcher.registry['operands']
+        self.assertEqual(bank['targets'], {})
+        self.assertEqual(bank['pending'], {})
+        self.assertEqual(bank['proposals'], {target: [[source, '/value', 'x']]})
+        state = json.loads(json.dumps(runtime.snapshot()))
+        runtime = Runtime(config, dispatcher, encoder=Encoder())
+        runtime.restore(state)
+        group(runtime, True)
+        group(runtime, False)
+        runtime.release_completed()
+        bank = dispatcher.registry['operands']
+        self.assertEqual(bank['targets'], {target: [[source, '/value', 'x']]})
+        self.assertEqual(bank['proposals'], {})
+        report = json.loads((root/'phases/phase1.json').read_text(encoding='utf-8'))
+        self.assertEqual(report['operand_policy']['write_eligible_rollouts'], 2)
+        self.assertEqual(report['operand_memory']['confirmed_proposals'], 1)
     def test_evaluation_never_mutates_training_bank(self):
         before = dynamic.digest(self.dispatcher.registry)
         episode = self.runtime.begin('unseen', PLAN, split='test')

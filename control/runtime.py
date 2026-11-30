@@ -719,6 +719,8 @@ class Runtime:
         outcome['runtime_sha256'] = dynamic.digest(self.config)
         if 'operand_counts' in context:
             outcome['operand_usage'] = context['operand_counts']
+        if 'operand_policy' in context:
+            outcome['operand_policy'] = context['operand_policy']
         with self.lock, (self.root/'outcomes.jsonl').open('a', encoding='utf-8') as stream:
             stream.write(json.dumps(outcome, sort_keys=True, allow_nan=False)+'\n')
         # Append-only evidence survives release_completed(); it does not mutate memory.

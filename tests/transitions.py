@@ -5,7 +5,7 @@
 from copy import deepcopy
 import unittest
 from control.isolation import ModelToolInputError, canonical_hash
-from control.evidence import (LEGACY_BINDINGS, REFERENCE, call_record, collect_operands, new_operands,
+from control.evidence import (EXPOSED_BINDINGS, LEGACY_BINDINGS, REFERENCE, call_record, collect_operands, new_operands,
     operand_observations, operand_witnesses, operands, publish_operands, reference_parameters,
     resolve_arguments, transition_feedback, validate_operands, validate_record)
 def reference(call_id="call1", path="/value"):
@@ -205,6 +205,21 @@ class TransitionTests(unittest.TestCase):
         memory, report = publish_operands(new_operands(), set(), pending, 2)
         self.assertEqual(list(operand_witnesses(memory)), links[1:])
         self.assertEqual(report['pending'], 2)
+
+    def test_previous_confirmation_without_exposure_receipt_is_a_proposal(self):
+        tools = {'a'*64: {}, 'b'*64: dict(name='consumer', code='def consumer(x: int):\n    return x')}
+        previous = dict(format=EXPOSED_BINDINGS, targets={'b'*64: [['a'*64, '/value', 'x']]}, proposals={},
+            pending={'b'*64: [['a'*64, '/count', 'x', [['c'*64, 'd'*64]]]]})
+        validate_operands(previous, tools)
+        visible = [dict(name='consumer', tool_version='b'*64)]
+        first = source(result={'value': 17})
+        self.assertEqual(operands(previous, tools, visible, [first]), [])
+        self.assertEqual(operands(previous, tools, visible, [first], allow_proposals=True)[0]['status'], 'proposed')
+        migrated, _ = publish_operands(previous, set(), operand_witnesses(previous), 4)
+        validate_operands(migrated, tools)
+        self.assertEqual(migrated['targets'], {})
+        self.assertEqual(migrated['proposals'], previous['targets'])
+        self.assertEqual(migrated['pending'], previous['pending'])
 if __name__ == "__main__":
     unittest.main()
 

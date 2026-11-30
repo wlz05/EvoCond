@@ -148,9 +148,17 @@ class Engine:
         self.freeze()
         return report
     def begin(self, context):
+        base = context['task_id']
         if self.operand_mode:
             context['operand_counts'] = dict(offered=0, references=0, matched_hints=0)
-        base = context['task_id']
+        if self.operand_inference:
+            train = context['split'] == 'train'
+            # Keep every rollout and revisit of a base question in one exposure arm.
+            draw = dynamic.digest(['operand_proposals', self.options['seed'], base])
+            visible = not train or draw[0] in '01234567'
+            active = bool(evidence.operand_proposals(self.registry['operands']))
+            context['operand_policy'] = dict(show_proposals=visible, proposals_in_bank=active,
+                allow_write=train and (not visible or not active))
         ordinal = self.groups.get(base, 0) if context['split'] == 'train' else 0
         if context['split'] == 'train':
             if ordinal >= self.options['rollouts']:
@@ -297,8 +305,9 @@ class Engine:
         output['exposure'] = exposure.build(result['access'], classes, selected, schemas)
         if self.operand_mode:
             output['note'] = evidence.REFERENCE_NOTE
+            visible = context.get('operand_policy', {}).get('show_proposals', False)
             output['operand_hints'] = evidence.operands(self.registry['operands'], registry['semantic'],
-                output['schemas'], context['calls'], allow_proposals=self.operand_inference) if self.operand_memory else []
+                output['schemas'], context['calls'], allow_proposals=visible) if self.operand_memory else []
             if output['operand_hints']:
                 hints = json.dumps(output['operand_hints'], separators=(',', ':')).replace('<', '\\u003c').replace('>', '\\u003e')
                 if any(row.get('status') == 'proposed' for row in output['operand_hints']):
@@ -402,7 +411,7 @@ class Engine:
             if self.operand_mode:
                 if self.operand_memory:
                     for row in rows:
-                        if row['terminal_success']:
+                        if row['terminal_success'] and (not self.operand_inference or row['operand_policy']['allow_write']):
                             links, candidates = evidence.operand_observations(row['calls'],
                                 row['dispatcher'].registry['semantic'], infer=self.operand_inference)
                             explicit.update(links)
@@ -490,6 +499,12 @@ class Engine:
                 offered=sum(row['operand_counts']['offered'] for row in training),
                 references=sum(row['operand_counts']['references'] for row in training),
                 matched_hints=sum(row['operand_counts']['matched_hints'] for row in training), **operand_report)
+        if self.operand_inference:
+            report['operand_policy'] = dict(
+                show_proposal_questions=sum(rows[0]['operand_policy']['show_proposals'] for rows in groups.values()),
+                withheld_proposal_questions=sum(not rows[0]['operand_policy']['show_proposals'] for rows in groups.values()),
+                write_eligible_rollouts=sum(row['operand_policy']['allow_write'] for row in training),
+                proposals_in_bank=bool(evidence.operand_proposals(self.registry['operands'])))
         with (self.runtime.root/'interventions.jsonl').open('a', encoding='utf-8') as stream:
             for row in labels:
                 stream.write(json.dumps(row, sort_keys=True, allow_nan=False)+'\n')

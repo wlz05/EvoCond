@@ -8,8 +8,9 @@ import re
 from control.isolation import ModelToolInputError, canonical_hash, finite_inputs, function_schema
 from control.contracts import _schema_check
 FORMAT = "searl_explicit_dataflow_v1"
-BINDINGS = 'evocond_operand_memory_v2'
+BINDINGS = 'evocond_operand_memory_v3'
 LEGACY_BINDINGS = 'evocond_operand_memory_v1'
+EXPOSED_BINDINGS = 'evocond_operand_memory_v2'
 REFERENCE = "__searl_result_ref__"
 IDENTITY = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 VERSION = re.compile(r"[0-9a-f]{64}\Z")
@@ -214,9 +215,9 @@ def collect_operands(window, candidates, base):
             window.pop(link, None)
             window[link] = (*seen, (base, value))
 def validate_operands(memory, tools):
-    if not isinstance(memory, dict) or memory.get('format') not in (BINDINGS, LEGACY_BINDINGS):
+    if not isinstance(memory, dict) or memory.get('format') not in (BINDINGS, LEGACY_BINDINGS, EXPOSED_BINDINGS):
         raise ValueError('Malformed operand memory')
-    tables = ('targets', 'proposals', 'pending') if memory['format'] == BINDINGS else ('targets',)
+    tables = ('targets',) if memory['format'] == LEGACY_BINDINGS else ('targets', 'proposals', 'pending')
     if set(memory) != {'format', *tables}:
         raise ValueError('Malformed operand memory fields')
     seen = set()
@@ -249,6 +250,12 @@ def validate_operands(memory, tools):
                 seen.add(key)
 def new_operands():
     return dict(format=BINDINGS, targets={}, proposals={}, pending={})
+def operand_proposals(memory):
+    if memory['format'] == BINDINGS:
+        return memory['proposals']
+    proposals = memory.get('proposals', {})
+    return {target: [*proposals.get(target, ()), *memory['targets'].get(target, ())]
+            for target in sorted(proposals.keys() | memory['targets'].keys())}
 def _links(table):
     return {(target, *row) for target, rows in table.items() for row in rows}
 def operand_witnesses(memory):
@@ -262,9 +269,8 @@ def _remember(table, links, limit):
         table[target] = ([item for item in existing if item != link]+[link])[-limit:]
     return table
 def publish_operands(memory, explicit, witnesses, limit):
-    legacy = memory['format'] == LEGACY_BINDINGS
-    targets = {} if legacy else memory['targets']
-    previous_proposals = memory['targets'] if legacy else memory['proposals']
+    targets = memory['targets'] if memory['format'] == BINDINGS else {}
+    previous_proposals = operand_proposals(memory)
     known, proposed = _links(targets), _links(previous_proposals)
     result = new_operands()
     result['targets'] = _remember(targets, explicit, limit)
@@ -290,10 +296,9 @@ def operands(memory, tools, schemas, ledger, *, allow_proposals=False):
     for call in ledger:
         if call['success'] and call['result_available'] and call['tool_version'] in tools:
             available.setdefault(call['tool_version'], []).append(call)
-    legacy = memory['format'] == LEGACY_BINDINGS
-    tables = [({}, False)] if legacy else [(memory['targets'], False)]
+    tables = [(memory['targets'], False)] if memory['format'] == BINDINGS else []
     if allow_proposals:
-        tables.append((memory['targets'] if legacy else memory['proposals'], True))
+        tables.append((operand_proposals(memory), True))
     hints = []
     for tool in schemas:
         target = tool['tool_version']
