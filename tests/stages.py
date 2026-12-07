@@ -8,9 +8,11 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 from control import dynamic, mixing as fusion, identity, relations, stage
 from control.runtime import Runtime, task_identity
 from control.evidence import OPERAND_PROBE_FORMAT, OPERAND_PROBE_MODES, REFERENCE, new_operands, resolve_arguments
+from control.evidence import SOURCE_PROBE_FORMAT, canonical_hash
 from tests import runtimes as fixtures
 Backend, PLAN, dispatcher_class = fixtures.Backend, fixtures.PLAN, fixtures.dispatcher_class
 class Encoder:
@@ -128,6 +130,69 @@ class StageTests(unittest.TestCase):
         self.assertEqual(offers, [0, 1, 1])
         self.assertEqual(points, [points[0]]*3)
         self.assertEqual(len(set(snapshots)), 1)
+    def test_source_substitution_uses_one_consumer_and_prior_visible_values(self):
+        class RecordingBackend(Backend):
+            def __init__(self, invariant):
+                self.replays = []
+                self.invariant = invariant
+            def run_function(self, source, name, inputs, timeout):
+                self.replays.append((name, deepcopy(inputs)))
+                if self.invariant:
+                    return dict(run_success=True, result=10)
+                return super().run_function(source, name, inputs, timeout)
+        question = 'sum and format'
+        task = task_identity(question)
+        registry = deepcopy(self.dispatcher.registry)
+        correct, decoy, consumer = (registry['aliases'][name] for name in ('add', 'report', 'format'))
+        registry['operands'] = new_operands()
+        registry['operands']['targets'][consumer] = [[correct, '/value', 'x']]
+        case = dict(consumer=dict(tool_version=consumer, occurrence=1, argument='x'),
+            correct=dict(tool_version=correct, occurrence=1, path='/value'),
+            decoy=dict(tool_version=decoy, occurrence=1, path='/value'),
+            shared_input=dict(correct='/x', decoy='/x'), oracle=dict(path='', equals=10))
+        manifest = dict(format=SOURCE_PROBE_FORMAT, cases={task: case})
+        protocol = dict(format=OPERAND_PROBE_FORMAT, mode='withheld', split='validation',
+            checkpoint_sha256='a'*64, dataset_sha256='b'*64, protocol_sha256='c'*64,
+            source_sha256='d'*64, environment_sha256='e'*64, source_cases_sha256=canonical_hash(manifest))
+        config = dict(self.config, contextual=dict(self.config['contextual'], variant='dataflow', top_k=4))
+        for name, value, late, expected in (('distinct', 9, False, 'sensitive'),
+                ('invariant', 9, False, 'invariant'), ('equal', 7, False, 'equal_values'),
+                ('late', 9, True, 'source_not_observed')):
+            with self.subTest(name=name):
+                folder = self.runtime.root/name
+                backend = RecordingBackend(name == 'invariant')
+                dispatcher = dispatcher_class()(folder/'registry.json', backend, initial_registry=registry)
+                runtime = Runtime(config, dispatcher, encoder=Encoder(), probe_root=folder,
+                    operand_probe=protocol, source_manifest=manifest)
+                episode = runtime.begin(question, PLAN, split='validation')
+                runtime.select(episode)
+                runtime.assistant(episode, 'Fetch the values')
+                runtime.observe(episode, 'add', {'value': 7}, version=correct, success=True, arguments={'x': 1})
+                args = dict(version=decoy, success=True, arguments={'x': 1, 'y': 8})
+                if not late:
+                    runtime.observe(episode, 'report', {'value': value}, **args)
+                self.assertFalse(runtime.select(episode)['operand_hints'])
+                runtime.assistant(episode, 'Format the value')
+                if late:
+                    runtime.observe(episode, 'report', {'value': value}, **args)
+                runtime.observe(episode, 'format', 10, version=consumer, success=True,
+                    arguments={'x': 7, 'y': 3}, source_consumer=True)
+                context = runtime.context(episode)
+                ledger = deepcopy(context['calls'])
+                self.assertFalse(backend.replays)
+                runtime.begin(question, PLAN, split='validation')
+                actor = SimpleNamespace(method_runtime=runtime, runtime_finish=runtime.finish,
+                    _runtime_sync_graph=lambda: None)
+                fixtures.actor_method('runtime_complete_batch')(actor, [episode], [None], 'validation')
+                self.assertEqual(context['calls'], ledger)
+                receipt = json.loads((folder/'outcomes.jsonl').read_text(encoding='utf-8'))['source_substitution']
+                self.assertEqual(receipt['status'], expected)
+                if expected in ('sensitive', 'invariant'):
+                    self.assertEqual(receipt['shared_input'], 'matched')
+                    self.assertEqual(receipt['hint'], 'correct')
+                    self.assertCountEqual(backend.replays, [('format', {'x': 7, 'y': 3}), ('format', {'x': 9, 'y': 3})])
+                else:
+                    self.assertFalse(backend.replays)
     def test_literal_candidates_cross_windows_and_restart_without_becoming_confirmed(self):
         for variant, batches in (('dataflow', 2), ('dataflow', 1), ('explicit', 1)):
             with self.subTest(variant=variant, batches=batches):

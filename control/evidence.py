@@ -5,7 +5,7 @@
 from __future__ import annotations
 from copy import deepcopy
 import re
-from control.isolation import ModelToolInputError, canonical_hash, finite_inputs, function_schema
+from control.isolation import ModelToolInputError, canonical_hash, finite_inputs, function_schema, validate_arguments
 from control.contracts import _schema_check
 FORMAT = "searl_explicit_dataflow_v1"
 BINDINGS = 'evocond_operand_memory_v3'
@@ -292,8 +292,18 @@ def publish_operands(memory, explicit, witnesses, limit):
     return result, report
 OPERAND_PROBE_FORMAT = 'evocond_operand_probe_v1'
 OPERAND_PROBE_MODES = ('withheld', 'confirmed', 'deployed')
+SOURCE_PROBE_FORMAT = 'evocond_source_probe_v1'
+SOURCE_ARMS = ('correct', 'decoy')
+SOURCE_UNSCORED = ('consumer_not_reached', 'natural_call_failed', 'decision_not_observed', 'source_not_observed',
+    'shared_input_mismatch',
+    'type_mismatch', 'equal_values', 'natural_argument_unmatched', 'schema_rejected',
+    'replay_failed', 'natural_replay_changed', 'correct_oracle_failed')
 def operand_probe(value):
     controls = ('checkpoint_sha256', 'dataset_sha256', 'protocol_sha256', 'source_sha256', 'environment_sha256')
+    if isinstance(value, dict) and 'source_cases_sha256' in value:
+        if value.get('mode') != 'withheld':
+            raise ValueError('Source substitution uses the hints-withheld trajectory')
+        controls += ('source_cases_sha256',)
     if (not isinstance(value, dict) or set(value) != {'format', 'mode', 'split', *controls}
             or value['format'] != OPERAND_PROBE_FORMAT or value['mode'] not in OPERAND_PROBE_MODES
             or value['split'] not in ('validation', 'test')
@@ -301,6 +311,148 @@ def operand_probe(value):
                    for key in controls)):
         raise ValueError('Invalid frozen operand probe controls')
     return dict(value)
+def source_cases(value):
+    'Validate independent source annotations before running the actor.'
+    def pointer(path):
+        return (isinstance(path, str) and len(path) <= 1024 and (not path or path.startswith('/'))
+                and re.search(r'~(?![01])', path) is None)
+    def selector(item, field):
+        return (isinstance(item, dict) and set(item) == {'tool_version', 'occurrence', field}
+                and isinstance(item['tool_version'], str) and VERSION.fullmatch(item['tool_version']) is not None
+                and type(item['occurrence']) is int and 1 <= item['occurrence'] <= 1000)
+    if (not isinstance(value, dict) or set(value) != {'format', 'cases'} or value['format'] != SOURCE_PROBE_FORMAT
+            or not isinstance(value['cases'], dict) or not value['cases']):
+        raise ValueError('Source probe requires a nonempty annotated case manifest')
+    for task, case in value['cases'].items():
+        if (not isinstance(task, str) or VERSION.fullmatch(task) is None or not isinstance(case, dict)
+                or set(case) != {'consumer', 'correct', 'decoy', 'shared_input', 'oracle'}):
+            raise ValueError('Invalid source probe question or case fields')
+        target = case['consumer']
+        if (not selector(target, 'argument') or not isinstance(target['argument'], str)
+                or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,127}', target['argument'])):
+            raise ValueError('Identify the immutable consumer and a top-level argument')
+        if not all(selector(case[arm], 'path') and pointer(case[arm]['path']) for arm in SOURCE_ARMS):
+            raise ValueError('Identify each producer occurrence and output path')
+        if all(case['correct'][key] == case['decoy'][key] for key in ('tool_version', 'occurrence')):
+            raise ValueError('Source substitution requires two distinct producer calls')
+        shared = case['shared_input']
+        if shared is not None and (not isinstance(shared, dict) or set(shared) != set(SOURCE_ARMS)
+                or not all(pointer(path) for path in shared.values())):
+            raise ValueError('Shared input needs one input pointer per source')
+        oracle = case['oracle']
+        if not isinstance(oracle, dict) or set(oracle) != {'path', 'equals'} or not pointer(oracle['path']):
+            raise ValueError('A source case needs an independently specified consumer-result oracle')
+        _json(oracle['equals'])
+    return deepcopy(value)
+def source_anchor(case, call, ledger, registry, hints, *, frontier):
+    'Capture a single realized consumer call and its prior state.'
+    target = case['consumer']
+    version, field = target['tool_version'], target['argument']
+    if call['tool_version'] != version or sum(row['tool_version'] == version for row in ledger)+1 != target['occurrence']:
+        return None
+    common = dict(consumer=version, argument=field, prefix_sha256=canonical_hash([row['sha256'] for row in ledger]),
+        shared_input='pending' if case['shared_input'] is not None else 'unannotated', hint='unavailable')
+    if not call['success'] or not call['result_available']:
+        return dict(common, status='natural_call_failed')
+    if frontier is None:
+        return dict(common, status='decision_not_observed')
+    if type(frontier) is not int or not 0 <= frontier <= len(ledger):
+        raise ValueError('Source probe decision frontier is inconsistent with the call ledger')
+    prior = ledger[:frontier]
+    common['decision_prefix_sha256'] = canonical_hash([row['sha256'] for row in prior])
+    sources, values, refs = {}, {}, {}
+    try:
+        for arm in SOURCE_ARMS:
+            item = case[arm]
+            matches = [row for row in prior if row['tool_version'] == item['tool_version']]
+            if len(matches) < item['occurrence']:
+                return dict(common, status='source_not_observed')
+            source = matches[item['occurrence']-1]
+            if not source['success'] or not source['result_available']:
+                return dict(common, status='source_not_observed')
+            sources[arm] = source
+            refs[arm] = {'call_id': source['call_id'], 'path': item['path']}
+            values[arm] = _pointer(source['result'], item['path'])
+    except ModelToolInputError:
+        return dict(common, status='source_not_observed')
+    common['producer_receipts_sha256'] = {arm: sources[arm]['sha256'] for arm in SOURCE_ARMS}
+    value_hashes = {arm: canonical_hash(value) for arm, value in values.items()}
+    common['source_value_sha256'] = value_hashes
+    if case['shared_input'] is not None:
+        try:
+            inputs = [canonical_hash(_pointer(sources[arm]['arguments'], case['shared_input'][arm]))
+                for arm in SOURCE_ARMS]
+        except ModelToolInputError:
+            return dict(common, status='shared_input_mismatch', shared_input='mismatch')
+        if inputs[0] != inputs[1]:
+            return dict(common, status='shared_input_mismatch', shared_input='mismatch')
+        common['shared_input'] = 'matched'
+        common['shared_input_sha256'] = inputs[0]
+    hint = next((item for item in hints if item['tool'] == call['name'] and item['argument'] == field), None)
+    common['hint'] = (next((arm for arm in SOURCE_ARMS if refs[arm] == hint['value'][REFERENCE]), 'other')
+        if hint is not None else 'absent')
+    if hint is not None:
+        common['hint_tier'] = hint.get('status', 'confirmed')
+    binding = next((item for item in call['bindings'] if item['target_path'] == '/'+_escape(field)), None)
+    common['observed_binding'] = (next((arm for arm in SOURCE_ARMS
+        if refs[arm] == {'call_id': binding['source_call_id'], 'path': binding['source_path']}), 'other')
+        if binding is not None else 'literal')
+    if type(values['correct']) is not type(values['decoy']):
+        return dict(common, status='type_mismatch')
+    if value_hashes['correct'] == value_hashes['decoy']:
+        return dict(common, status='equal_values')
+    arguments = call['arguments']
+    observed = canonical_hash(arguments[field]) if field in arguments else None
+    natural = next((arm for arm in SOURCE_ARMS if value_hashes[arm] == observed), None)
+    if natural is None:
+        return dict(common, status='natural_argument_unmatched')
+    spec = registry['semantic'].get(version)
+    if spec is None:
+        raise ValueError('Source probe consumer version is missing from the private registry')
+    untouched = {key: value for key, value in arguments.items() if key != field}
+    prepared = {}
+    try:
+        for arm in SOURCE_ARMS:
+            # Resolve only the edited slot; leave every other resolved argument literal.
+            bound, _ = resolve_arguments({field: {REFERENCE: refs[arm]}}, [sources[arm]])
+            prepared[arm] = {**deepcopy(untouched), **bound}
+            validate_arguments(spec['code'], spec['name'], prepared[arm])
+    except (ValueError, TypeError, SyntaxError, RecursionError):
+        return dict(common, status='schema_rejected')
+    receipt = dict(common, status='ready', natural_source_value=natural,
+        other_arguments_sha256=canonical_hash(untouched), natural_result_sha256=call['result_sha256'])
+    return dict(receipt, replay=dict(spec=deepcopy(spec), arguments=prepared))
+def replay_source(anchor, oracle, backend, *, task):
+    'Replay both validated calls on fresh isolated executions and score the consumer.'
+    if anchor is None:
+        return dict(status='consumer_not_reached', hint='unavailable', shared_input='pending')
+    if anchor['status'] != 'ready':
+        return dict(anchor)
+    from control.dynamic import _run, digest
+    spec = anchor['replay']
+    receipt = {key: value for key, value in anchor.items() if key != 'replay'}
+    order = SOURCE_ARMS if digest([task, 'source_replay'])[0] in '01234567' else SOURCE_ARMS[::-1]
+    results = {arm: _run(backend, spec['spec'], spec['arguments'][arm], 15.0) for arm in order}
+    cells = {}
+    for arm, result in results.items():
+        success = result['run_success'] and 'result' in result
+        matched = False
+        if success:
+            try:
+                matched = canonical_hash(_pointer(result['result'], oracle['path'])) == canonical_hash(oracle['equals'])
+            except ModelToolInputError:
+                pass
+        cells[arm] = dict(success=success, oracle=matched,
+            arguments_sha256=canonical_hash(spec['arguments'][arm]),
+            result_sha256=canonical_hash(result['result']) if success else None)
+    receipt.update(cells=cells, execution_order=list(order))
+    if not all(cell['success'] for cell in cells.values()):
+        return dict(receipt, status='replay_failed')
+    if cells[anchor['natural_source_value']]['result_sha256'] != anchor['natural_result_sha256']:
+        return dict(receipt, status='natural_replay_changed')
+    if not cells['correct']['oracle']:
+        return dict(receipt, status='correct_oracle_failed')
+    return dict(receipt, status='invariant' if cells['decoy']['oracle'] else 'sensitive')
 def operands(memory, tools, schemas, ledger, *, allow_proposals=False):
     'Offer one unambiguous live operand per visible tool.'
     available = {}

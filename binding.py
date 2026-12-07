@@ -10,7 +10,7 @@ import random
 import re
 from control.binding import FORMAT
 from control.contracts import relative, strict_json
-from control.evidence import OPERAND_PROBE_MODES, operand_probe
+from control.evidence import OPERAND_PROBE_MODES, SOURCE_ARMS, SOURCE_UNSCORED, canonical_hash, operand_probe, source_cases
 from control.outcomes import FORMAT as OUTCOME_FORMAT
 from bootstrap import artifact_rows
 from judge import digest, text_hash
@@ -208,9 +208,47 @@ def operand_comparison(folders, judge=None):
                     for label, mode in (('baseline', left), ('candidate', right))})
         result['contrasts'][right+'_vs_'+left] = row
     return result
+def source_comparison(folder):
+    attempt = operand_attempt(folder, 'withheld')
+    protocol, episodes = attempt['protocol'], attempt['episodes']
+    manifest = source_cases(read_object(folder/'sources.json'))
+    cases = manifest['cases']
+    if (canonical_hash(manifest) != protocol.get('source_cases_sha256')
+            or set(cases) != {task for task, row in episodes.items() if 'source_substitution' in row}):
+        raise ValueError('Source substitution receipts must cover exactly the frozen annotated cases')
+    grouped = defaultdict(lambda: dict(status=Counter(), hint=Counter(), scored_hint=Counter(),
+        scored_binding=Counter(), scored=0, replay_calls=0))
+    for task, case in cases.items():
+        receipt = episodes[task]['source_substitution']
+        status = receipt.get('status')
+        if status not in (*SOURCE_UNSCORED, 'sensitive', 'invariant'):
+            raise ValueError('Missing or invalid source substitution status')
+        if status != 'consumer_not_reached' and (
+                receipt['consumer'] != case['consumer']['tool_version'] or receipt['argument'] != case['consumer']['argument']):
+            raise ValueError('Source substitution changed the annotated consumer or slot')
+        hint = receipt.get('hint')
+        if hint not in ('correct', 'decoy', 'other', 'absent', 'unavailable'):
+            raise ValueError('Invalid source hint classification')
+        group = grouped['unannotated' if case['shared_input'] is None else receipt['shared_input']]
+        group['status'][status] += 1
+        group['hint'][hint] += 1
+        group['replay_calls'] += len(receipt.get('cells', {}))
+        if status in ('sensitive', 'invariant'):
+            cells = receipt.get('cells', {})
+            natural = receipt.get('natural_source_value')
+            if (set(cells) != set(SOURCE_ARMS) or natural not in SOURCE_ARMS
+                    or any(cells[arm]['success'] is not True for arm in SOURCE_ARMS)
+                    or cells['correct']['oracle'] is not True or cells['decoy']['oracle'] is not (status == 'invariant')
+                    or cells[natural]['result_sha256'] != receipt['natural_result_sha256']
+                    or cells['correct']['arguments_sha256'] == cells['decoy']['arguments_sha256']):
+                raise ValueError('Scored source pair lacks an aligned control or distinct argument values')
+            group['scored'] += 1
+            group['scored_hint'][hint] += 1
+            group['scored_binding'][receipt['observed_binding']] += 1
+    return dict(format='evocond_source_comparison_v1', controls=protocol, scheduled=len(cases), groups=dict(grouped))
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('kind', choices=('events', 'paired', 'operands'))
+    parser.add_argument('kind', choices=('events', 'paired', 'operands', 'sources'))
     parser.add_argument('--input', type=Path, required=True)
     parser.add_argument('--confirmed', type=Path)
     parser.add_argument('--deployed', type=Path)
@@ -225,7 +263,8 @@ def main(argv=None):
     else:
         if args.confirmed is not None or args.deployed is not None or args.judge is not None:
             parser.error('Operand attempt and judge paths require the operands command')
-        report = (events if args.kind == 'events' else paired)(rows(args.input))
+        report = source_comparison(args.input) if args.kind == 'sources' else (
+            events if args.kind == 'events' else paired)(rows(args.input))
     if args.run:
         if args.output is None:
             parser.error('--run requires a new output file')

@@ -21,6 +21,7 @@ FORMAT = "evocond_searl_runtime_v1"
 CHECKPOINT_FORMAT = 'evocond_paired_checkpoint_v1'
 ARMS = ("searl", "evocond", "teacher")
 TEACHER_MODES = ("exact_policy", "frozen_controller_transfer", "semantic_fallback_on_policy_change")
+MISSING_RESULT = object()
 def checkpoint_members(folder):
     folder = Path(folder).resolve(strict=True)
     state = strict_json((folder/'method_runtime/runtime.json').read_text(encoding='utf-8-sig'), max_text=64*1024*1024)
@@ -233,7 +234,7 @@ def recovery(history):
     query = next((r["content"] for r in reversed(history) if r["role"] == "user"), "")
     return Controller().decide(query, visible, [])
 class Runtime:
-    def __init__(self, config, dispatcher, *, encoder=None, probe_root=None, operand_probe=None):
+    def __init__(self, config, dispatcher, *, encoder=None, probe_root=None, operand_probe=None, source_manifest=None):
         from control.binding import validate_strategy, validate_credit
         validate_strategy(config.get('binding_strategy', 'reject'), enabled=bool(config.get('value_contracts', False)))
         validate_credit(config.get('binding_credit', 'native_only'))
@@ -255,6 +256,14 @@ class Runtime:
             if probe_root is None or (config.get('contextual') or {}).get('variant') not in BINDING_MODES:
                 raise ValueError('Operand probes require an isolated operand-memory runtime')
             self.operand_probe = validate_probe(operand_probe)
+        self.source_cases = {}
+        source_hash = (self.operand_probe or {}).get('source_cases_sha256')
+        if source_hash is not None or source_manifest is not None:
+            from control.evidence import canonical_hash, source_cases
+            source_manifest = source_cases(source_manifest)
+            if source_hash != canonical_hash(source_manifest):
+                raise ValueError('Source annotations differ from the frozen operand probe')
+            self.source_cases = source_manifest['cases']
         if probe_root is not None:
             if self.root == Path(probe_root).resolve() or not config.get('contextual'):
                 raise ValueError('Search probe requires an isolated contextual runtime')
@@ -627,8 +636,9 @@ class Runtime:
         context['recovery'], context['plan'] = state, state['plan']
         context['plan_error'], context['last_subtask'] = None, None
         return {'accepted': True, 'plan': context['plan'], 'revision': state['revision']}
-    def observe(self, identity, name, result, *, success, version=None, arguments=None, execution_result=None, bindings=(),
-                executed=True, recovery_name=None, recovery_arguments=None, binding_audit=None, document_search=None):
+    def observe(self, identity, name, result, *, success, version=None, arguments=None,
+                execution_result=MISSING_RESULT, bindings=(), executed=True, recovery_name=None,
+                recovery_arguments=None, binding_audit=None, document_search=None, source_consumer=False):
         from control.evidence import call_record
         context = self.active_context(identity)
         if type(success) is not bool or type(executed) is not bool or (not executed and success):
@@ -648,7 +658,7 @@ class Runtime:
             execution_success=success if executed else None, tool_version=version)])
         record = None
         if executed:
-            ledger_result = result if execution_result is None else execution_result
+            ledger_result = result if execution_result is MISSING_RESULT else execution_result
             available = len(json.dumps(ledger_result, ensure_ascii=False, allow_nan=False).encode()) <= 60000
             actual_arguments = arguments if arguments is not None else {}
             # Stabilize visible references across paired diagnostic runs.
@@ -667,6 +677,14 @@ class Runtime:
             invocation = dict(name=name, tool_version=version, success=success, subtask=subtask,
                 relation_context=deepcopy(context.get('relation_context')))
             updates.update(plan=plan, invocations=context['invocations']+[invocation], calls=context['calls']+[record])
+            case = self.source_cases.get(context['task_id']) if source_consumer else None
+            if case is not None and version == case['consumer']['tool_version'] and 'source_anchor' not in context:
+                from control.evidence import source_anchor
+                turn, frontier, hints = context.get('source_shadow', (None, None, []))
+                anchor = source_anchor(case, record, context['calls'], context['dispatcher'].registry,
+                    hints, frontier=frontier if turn == context['assistant_turn']-1 else None)
+                if anchor is not None:
+                    updates['source_anchor'] = anchor
             if success and record['bindings'] and 'operand_counts' in context:
                 from control.evidence import REFERENCE
                 counts = dict(context['operand_counts'])
@@ -738,6 +756,11 @@ class Runtime:
         if self.operand_probe is not None:
             outcome['operand_probe'] = self.operand_probe
             outcome['operand_opportunities'] = context['operand_opportunities']
+        case = self.source_cases.get(context['task_id'])
+        if case is not None:
+            from control.evidence import replay_source
+            outcome['source_substitution'] = replay_source(context.get('source_anchor'), case['oracle'],
+                context['dispatcher'].backend, task=context['task_id'])
         with self.lock, (self.root/'outcomes.jsonl').open('a', encoding='utf-8') as stream:
             stream.write(json.dumps(outcome, sort_keys=True, allow_nan=False)+'\n')
         # Append-only evidence survives release_completed(); it does not mutate memory.

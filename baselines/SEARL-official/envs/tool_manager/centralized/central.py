@@ -1165,15 +1165,22 @@ class CentralizedToolActor:
             if probe_path and operand_path:
                 raise ValueError('Search and operand probes are separate evaluations')
             operand = json.loads(Path(operand_path).read_text(encoding='utf-8')) if operand_path else None
+            source_manifest = None
             if operand_path:
                 from control.evidence import operand_probe
                 operand = operand_probe(operand)
+                if 'source_cases_sha256' in operand:
+                    from control.contracts import strict_json
+                    source_manifest = strict_json(
+                        Path(operand_path).with_name('sources.json').read_text(encoding='utf-8'),
+                        max_text=64*1024*1024)
                 probe_path = operand_path
             probe_root = Path(probe_path).parent/'runtime' if probe_path else None
             expected = probe_root/'registry.json' if probe_root else Path(config['registry_path'])
             if expected.resolve() != Path(os.environ['SEARL_DYNAMIC_REGISTRY']).resolve():
                 raise ValueError("Runtime registry differs from isolated execution registry")
-            self.method_runtime = Runtime(config, dispatcher, probe_root=probe_root, operand_probe=operand)
+            self.method_runtime = Runtime(config, dispatcher, probe_root=probe_root, operand_probe=operand,
+                source_manifest=source_manifest)
             if config['arm'] in ('searl', 'evocond') and (not self.use_graphrag or self.graphrag_engine is None):
                 raise ValueError("SEARL/EvoCond runtime requires the declared official GraphRAG; no silent fallback")
             self._runtime_sync_graph()
@@ -1273,8 +1280,13 @@ class CentralizedToolActor:
                                             'registry': context['dispatcher'].registry})
         # Validation padding trajectories may be omitted from the unpadded result.
         if split != 'train':
-            for identity, context in list(self.method_runtime.contexts.items()):
-                if context['split'] == split:
+            received = set(identities)
+            padding = [identity for identity, context in self.method_runtime.contexts.items()
+                       if context['split'] == split and identity not in received]
+            if self.method_runtime.operand_probe is not None:
+                self.method_runtime.discard(padding)
+            else:
+                for identity in padding:
                     self.runtime_finish(identity)
         self.method_runtime.release_completed()
         self._runtime_sync_graph()
@@ -2568,6 +2580,7 @@ class CentralizedToolActor:
         if binding_audit['after']['blocked']:
             check = binding_audit['after']
         version, success, receipt, document_search = None, False, None, None
+        source_consumer = False
         if check['blocked']:
             result = json.dumps({'error': 'visible_requirement_conflict', 'audit': check}, ensure_ascii=False)
         elif name in ('create_and_execute_mcp', 'create_and_execute_mcp-create_and_execute_mcp'):
@@ -2592,6 +2605,7 @@ class CentralizedToolActor:
             except ModelToolInputError as exc:
                 return invalid(exc)
             success, version = receipt.get('run_success') is True, receipt.get('tool_version')
+            source_consumer = True
             result = json.dumps(receipt, ensure_ascii=False, allow_nan=False)
         elif name in ('execute_python_code', 'execute_python_code-execute_python_code'):
             try:
@@ -2625,7 +2639,7 @@ class CentralizedToolActor:
                 execution_result=receipt.get('execution_result', receipt.get('result', result)) if receipt else result,
                 bindings=receipt.get('input_bindings', bindings) if receipt else bindings,
                 executed=not check['blocked'], recovery_name=name, recovery_arguments=resolved,
-                binding_audit=binding_audit, document_search=document_search)
+                binding_audit=binding_audit, document_search=document_search, source_consumer=source_consumer)
         except (ValueError, KeyError, TypeError) as error:
             if document_search is not None and context.get('search_probe'):
                 raise SandboxInfrastructureError('Executed search could not be recorded against the probe budget') from error

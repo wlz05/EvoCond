@@ -54,6 +54,35 @@ python -B binding.py operands --input "$withheld_attempt" --confirmed "$confirme
 
 The paths above refer to the completed attempt directories and the offline judge output. The primary contrasts cover every scheduled question. The first-eligible comparison also reports matched prefixes, cases without an opportunity, and mismatches. A reference match measures successful use of the suggested source. Scored answer pairs measure the benefit of offering it. The first-eligible subset describes where the guidance could be tested at the same decision, while the full-split comparison measures its deployment effect. [experiment.py](experiment.py) · [binding.py](binding.py)
 
+### Same-type source substitution
+
+Annotate a question from the frozen split with the correct source, a same-type distractor, and an independent check on the consumer result. Use the normalized question SHA-256 and immutable version IDs. Occurrences are one-based within each tool version in the execution ledger, including registered creation calls. The consumer itself must be an ordinary call to an admitted isolated tool. The optional shared-input pointers identify the input field whose value the two producer calls must share.
+
+```json
+{
+  "format": "evocond_source_probe_v1",
+  "cases": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+      "consumer": {"tool_version": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "occurrence": 1, "argument": "order_id"},
+      "correct": {"tool_version": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "occurrence": 1, "path": "/id"},
+      "decoy": {"tool_version": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", "occurrence": 1, "path": "/id"},
+      "shared_input": {"correct": "/customer", "decoy": "/customer"},
+      "oracle": {"path": "/order_id", "equals": "expected-order"}
+    }
+  }
+}
+```
+
+Replace the example IDs and expected result with independently annotated values. Set `shared_input` to `null` for cases without a shared-input annotation. Use a result criterion from the task or fixture, such as a record ID or a verification flag. A value chosen after observing either replay cannot serve as the ground truth for that pair.
+
+```bash
+python -B experiment.py evaluate --root "$run_root" --arm teacher --resume "$checkpoint" \
+  --split validation --operand-probe withheld --source-probe "$cases" --run
+python -B binding.py sources --input "$completed_attempt"
+```
+
+The actor runs once. Both source values must be present before it chose the consumer call. After the episode, the evaluator repeats that exact tool version in isolation with its other resolved parameters fixed. The natural call must match one arm's value and its replay must reproduce the natural result. The report separates memory's hidden source choice from the replay effect. A scored pair is sensitive if only the correct source satisfies the oracle and invariant if both satisfy it. Equal values, missing calls, input mismatches and failed controls stay in the scheduled denominator with their status. These pairs measure the local effect on the consumer. The ordinary paired evaluation measures the effect of showing hints on whole-task success.
+
 ## Architecture
 
 ```mermaid

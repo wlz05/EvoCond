@@ -23,7 +23,7 @@ from control.runtime import validate_config as validate_runtime
 from control.runtime import execution_context_fingerprint
 from control.runtime import verify_checkpoint
 from control.runtime import FORMAT as RUNTIME_FORMAT
-from control.evidence import OPERAND_PROBE_FORMAT, OPERAND_PROBE_MODES, operand_probe
+from control.evidence import OPERAND_PROBE_FORMAT, OPERAND_PROBE_MODES, operand_probe, source_cases
 from splits import audit, file_digest, rows
 from convert import prepared, validate_official_row, question_hash
 from control.contracts import publish, relative, strict_json
@@ -416,17 +416,20 @@ def search_protocol(path, cell, frozen, root, arm, workspace):
         checkpoint=search.revision(actor/'checkpoint.json'), bank=search.revision(bank/'checkpoint.json'),
         protocol_sha256=canonical_hash(spec)), str(actor)
 
-def operand_protocol(frozen, current, split, mode, resume, environment_hash):
+def operand_protocol(frozen, current, split, mode, resume, environment_hash, source_manifest=None):
     from control.stage import BINDING_MODES
     config = frozen['config']
     if (config.get('contextual') or {}).get('variant') not in BINDING_MODES:
         raise ValueError('Operand probes require an explicit or dataflow checkpoint')
-    return operand_probe(dict(format=OPERAND_PROBE_FORMAT, mode=mode, split=split,
+    protocol = dict(format=OPERAND_PROBE_FORMAT, mode=mode, split=split,
         checkpoint_sha256=file_digest(Path(resume)/'checkpoint.json'),
         dataset_sha256=file_digest(Path(config['datasets'][split])),
         protocol_sha256=canonical_hash(frozen), environment_sha256=environment_hash,
         source_sha256=canonical_hash({key: current['fingerprints'][key]['sha256']
-            for key in ('method_source', 'official_source')})))
+            for key in ('method_source', 'official_source')}))
+    if source_manifest is not None:
+        protocol['source_cases_sha256'] = canonical_hash(source_manifest)
+    return operand_probe(protocol)
 
 def launch_spec(frozen, root, arm, *, stage="train", split="validation", resume=None, attempt="attempt"):
     if stage not in ('train', 'evaluate') or split not in ('validation', 'test'):
@@ -601,6 +604,7 @@ def main():
     parser.add_argument('--search-adoption', help='Select the new checkpoint branch from a disjoint calibration receipt')
     parser.add_argument('--operand-probe', choices=OPERAND_PROBE_MODES,
         help='Replay a frozen operand checkpoint with the chosen hint exposure')
+    parser.add_argument('--source-probe', help='Annotated source pairs for the withheld operand evaluation')
     parser.add_argument("--run", action="store_true")
     parser.add_argument('--workspace', type=Path, default=Path('.'))
     args = parser.parse_args()
@@ -609,6 +613,8 @@ def main():
         parser.error('Use --search-probe with one of --search-cell or --search-adoption for validation without --resume')
     if args.operand_probe and (args.stage != 'evaluate' or not args.resume or args.search_probe):
         parser.error('--operand-probe requires evaluate and its paired --resume checkpoint')
+    if args.source_probe and args.operand_probe != 'withheld':
+        parser.error('--source-probe requires --operand-probe withheld')
     workspace = args.workspace.resolve(strict=True)
     root = (workspace/args.root).resolve()
     protocol = root / "protocol.json"
@@ -643,10 +649,17 @@ def main():
         raise ValueError("Arm runtime configuration changed after freezing")
     attempt = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     resume = str((workspace/args.resume).resolve()) if args.resume else None
+    source_manifest = None
     if args.operand_probe:
         from control.stage import BINDING_MODES
         if (frozen['config'].get('contextual') or {}).get('variant') not in BINDING_MODES:
             parser.error('--operand-probe requires an explicit or dataflow checkpoint')
+    if args.source_probe:
+        source_manifest = source_cases(read(relative(workspace, args.source_probe)))
+        dataset = Path(frozen['config']['datasets'][args.split])
+        scheduled = {question_hash(validate_official_row(row)) for row in rows(dataset)}
+        if not source_manifest['cases'].keys() <= scheduled:
+            raise ValueError('Source probe contains questions outside the frozen evaluation split')
     probe, adoption = None, None
     if args.search_probe:
         probe, resume = search_protocol(args.search_probe, args.search_cell or 'new_semantic', frozen, root, args.arm, workspace)
@@ -682,6 +695,8 @@ def main():
             RL_FACTORY_SEARCH_CACHE_DIR=str(target/'runtime/searchcache'),
             LOG_PATH=str(target/'rollout.log'), WANDB_DIR=str(target/'wandb'))
         preview.update(command=command, operand_mode=args.operand_probe, operand_attempt=str(target))
+        if source_manifest is not None:
+            preview['source_cases'] = len(source_manifest['cases'])
     print(json.dumps(dict(preview, log=env['LOG_PATH'])))
     if not args.run:
         return
@@ -703,7 +718,10 @@ def main():
             probe['environment_sha256'] = environment_hash
             write_new(probe_file, probe)
         if args.operand_probe:
-            write_new(probe_file, operand_protocol(frozen, current, args.split, args.operand_probe, resume, environment_hash))
+            if source_manifest is not None:
+                write_new(target/'sources.json', source_manifest)
+            write_new(probe_file, operand_protocol(frozen, current, args.split, args.operand_probe,
+                resume, environment_hash, source_manifest))
         write_new(record, {"command": command, "stage": args.stage, "split": args.split,
                            "protocol_sha256": canonical_hash(frozen),
                            "resume": args.resume if probe is None else Path(resume).relative_to(workspace).as_posix(),

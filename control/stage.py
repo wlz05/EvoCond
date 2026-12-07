@@ -321,6 +321,8 @@ class Engine:
                             prefix_sha256=dynamic.digest([context['history'], context['calls']]),
                             candidates_sha256=dynamic.digest(output['schemas']))
                 if operand_probe['mode'] == 'withheld':
+                    if context['task_id'] in self.runtime.source_cases:
+                        context['source_shadow'] = (turn, len(context['calls']), deepcopy(hints))
                     hints = []
                 elif operand_probe['mode'] == 'confirmed':
                     hints = [hint for hint in hints if hint.get('status') != 'proposed']
