@@ -20,14 +20,39 @@ At execution, the actor sees the semantic tool list and optional references into
 
 Ordinary binding resolves a source the caller has already specified. EvoCond learns where to suggest looking for that source. GTool uses dependencies to plan tool sequences. ToolGraph compiles a catalog-level dependency graph and uses it to score candidate actions, with its LLM estimator reading concrete arguments. EvoCond uses execution receipts to suggest a live operand while keeping the semantic ordering. Its bank is written from training only at the standard publication barrier. [GTool](https://proceedings.iclr.cc/paper_files/paper/2026/hash/715cf37ace0cb884530ab593eea6a50c-Abstract-Conference.html) · [ToolGraph](https://arxiv.org/html/2611.20569)
 
+SEARL registers tools with subtask dependencies and traverses its graph to recommend tools for a new plan. EvoCond stores a producer version and output path together with a consumer version and argument slot. The actor can use that relation after unrelated calls have intervened, once the current episode has a compatible result. [SEARL, §3.4 and Appendix F](https://aclanthology.org/2026.acl-long.1125.pdf)
+
 | Condition | What the actor receives |
 |---|---|
+| `searl` | The pinned SEARL tool graph and native actor cadence |
+| `pace` | The same SEARL tool graph with the two-batch actor cadence |
 | `evocond` | The original relation-ordering policy |
 | `references` | Semantic tools and the explicit reference syntax |
 | `explicit` | The same interface with hints learned from explicit transfers |
 | `dataflow` | Confirmed hints and provisional hints from corroborated literals |
 
-Run the existing `configs`, `prepare`, `train`, and `evaluate` stages with `--suite dataflow` on a fresh study root. Start every condition from the same weights and splits. Phase reports distinguish pending candidates, new proposals, confirmations, and write-eligible rollouts. Episode outcomes record proposal assignment, hints offered, successful references, and references matching a hint from the decision that produced the call. The summary reports the cold-start comparison between `dataflow` and `explicit` across seeds. [run.py](run.py) · [summary.py](summary.py)
+Run the existing `configs`, `prepare`, `train`, and `evaluate` stages with `--suite dataflow` on a fresh study root. Start every condition from the same weights and splits. Phase reports distinguish pending candidates, new proposals, confirmations, and write-eligible rollouts. The four-seed summary reports system-level contrasts against SEARL and its cadence control, and the cold-start comparison with explicit-only learning. These contrasts include differences in the actors learned by each system. [run.py](run.py) · [summary.py](summary.py)
+
+### Fixed-checkpoint dataflow evaluation
+
+Choose one paired `dataflow` checkpoint for a seed using the ordinary validation selection procedure. Run the same split and checkpoint in each cell. All cells use semantic ordering, the same reference syntax and the same read-only memory snapshot. `withheld` hides all learned hints, `confirmed` shows only those verified by explicit transfers, and `deployed` additionally shows eligible proposals.
+
+```bash
+for mode in withheld confirmed deployed; do
+  python -B experiment.py evaluate --root runs/study/dataflow/dataflow/seed42 \
+    --arm teacher --resume runs/study/dataflow/dataflow/seed42/teacher/checkpoints/global_step_10 \
+    --split validation --operand-probe "$mode" --run || break
+done
+```
+
+Use the actual run root and selected checkpoint in place of the example. Final test uses the locked checkpoint and `--split test --allow-test`. Each attempt exports its answers, checkpoint and split fingerprints, and the first eligible prompt history and ordered-candidate fingerprints for each hint tier. Use the three answer exports in the standard judge manifest with condition labels `withheld`, `confirmed`, and `deployed`.
+
+```bash
+python -B binding.py operands --input "$withheld_attempt" --confirmed "$confirmed_attempt" \
+  --deployed "$deployed_attempt" --judge "$judge_output"
+```
+
+The paths above refer to the completed attempt directories and the offline judge output. The primary contrasts cover every scheduled question. The first-eligible comparison also reports matched prefixes, cases without an opportunity, and mismatches. A reference match measures successful use of the suggested source. Scored answer pairs measure the benefit of offering it. The first-eligible subset describes where the guidance could be tested at the same decision, while the full-split comparison measures its deployment effect. [experiment.py](experiment.py) · [binding.py](binding.py)
 
 ## Architecture
 

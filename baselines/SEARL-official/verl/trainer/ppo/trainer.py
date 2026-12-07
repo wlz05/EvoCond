@@ -1457,6 +1457,11 @@ class RayPPOTrainer:
         if self.config.actor_rollout_ref.env.get('search_probe_path'):
             logger.log(data=self._validate(), step=self.global_steps)
             return
+        if self.config.actor_rollout_ref.env.get('operand_probe_path'):
+            if not self.config.trainer.val_only or self.val_reward_fn is None or method_actor is None:
+                raise ValueError('Operand probes need the read-only validation driver')
+            logger.log(data=self._validate(), step=self.global_steps)
+            return
 
         if self.config.trainer.get('teacher_collect_mode'):
             from verl.trainer.collection import run

@@ -9,7 +9,13 @@ from pathlib import Path
 import random
 import re
 from control.binding import FORMAT
+from control.contracts import relative, strict_json
+from control.evidence import OPERAND_PROBE_MODES, operand_probe
+from control.outcomes import FORMAT as OUTCOME_FORMAT
 from bootstrap import artifact_rows
+from judge import digest, text_hash
+from report import paired_summary
+from splits import file_digest
 CELLS = ('semantic.reject', 'semantic.rebind', 'structural.reject', 'structural.rebind')
 def rows(path):
     yield from artifact_rows(path)
@@ -92,14 +98,134 @@ def paired(records, *, samples=1000, seed=42):
     return {'independent_tasks': len(groups), 'paired_receipts': len(seen), 'estimates': estimates,
             'first_action_comparisons': dict(divergences),
             'claim': 'Caller-recorded paired execution; cluster by base task. Not validated causal identification or a safety bound.'}
+def read_object(path):
+    return strict_json(path.read_text(encoding='utf-8-sig'), max_text=128_000_000)
+def indexed(records, field):
+    result = {}
+    for row in records:
+        key = row.get(field) if isinstance(row, dict) else None
+        if not isinstance(key, str) or not re.fullmatch(r'[a-f0-9]{64}', key) or key in result:
+            raise ValueError('Expected one identified receipt per scheduled question')
+        result[key] = row
+    return result
+def operand_attempt(folder, mode):
+    protocol_path = folder/'protocol.json'
+    protocol = operand_probe(read_object(protocol_path))
+    complete = read_object(folder/'complete.json')
+    if not isinstance(complete, dict) or protocol['mode'] != mode or file_digest(protocol_path) != complete.get('protocol_sha256'):
+        raise ValueError('Operand attempt is incomplete or has a mismatched exposure mode')
+    exports = relative(folder, complete['answers'])
+    outcomes = folder/'runtime/outcomes.jsonl'
+    if (file_digest(exports) != complete.get('answers_sha256')
+            or file_digest(outcomes) != complete.get('outcomes_sha256')):
+        raise ValueError('Operand attempt changed after completion')
+    answers = indexed(rows(exports), 'question_sha256')
+    episodes = indexed(rows(outcomes), 'task_id')
+    if (type(complete.get('questions')) is not int or complete['questions'] < 1
+            or answers.keys() != episodes.keys() or len(answers) != complete['questions']):
+        raise ValueError('Operand attempt must cover its complete scheduled split')
+    for row in episodes.values():
+        usage = row.get('operand_usage', {})
+        opportunities = row.get('operand_opportunities')
+        if (row.get('format') != OUTCOME_FORMAT or row.get('split') != protocol['split']
+                or row.get('operand_probe') != protocol or row.get('variant') not in ('explicit', 'dataflow')
+                or row.get('collection_branch') is not False or not isinstance(usage, dict)
+                or set(usage) != {'offered', 'references', 'matched_hints'}
+                or any(type(count) is not int or count < 0 for count in usage.values())
+                or usage['matched_hints'] > usage['references']
+                or (mode == 'withheld' and (usage['offered'] or usage['matched_hints']))
+                or not isinstance(opportunities, dict) or set(opportunities)-{'confirmed', 'proposed'}):
+            raise ValueError('Invalid operand exposure or execution receipt')
+        for point in opportunities.values():
+            if (not isinstance(point, dict) or set(point) != {'turn', 'prefix_sha256', 'candidates_sha256'}
+                    or type(point['turn']) is not int or point['turn'] < 0
+                    or any(not isinstance(point[key], str) or not re.fullmatch(r'[a-f0-9]{64}', point[key])
+                           for key in ('prefix_sha256', 'candidates_sha256'))):
+                raise ValueError('Invalid first eligible turn')
+    return dict(protocol=protocol, complete=complete, answers=answers, episodes=episodes)
+def operand_scores(folder, attempts):
+    protocol = read_object(folder/'judge_protocol.json')
+    report = read_object(folder/'judge_report.json')
+    modes = set(attempts)
+    scope = attempts['withheld']['protocol']
+    if (report.get('complete') is not True or digest(protocol) != report.get('protocol_sha256')
+            or protocol.get('split') != scope['split'] or protocol.get('samples_per_question') != 1
+            or protocol.get('dataset', {}).get('sha256') != scope['dataset_sha256']
+            or set(protocol.get('arms', {})) != modes):
+        raise ValueError('Offline judge must score the same split and all operand attempts')
+    scores = {}
+    for mode, attempt in attempts.items():
+        recorded = protocol['arms'][mode]
+        if recorded.get('sha256') != attempt['complete']['answers_sha256'] or recorded.get('missing_scored_zero') != 0:
+            raise ValueError('Judge export does not match the completed operand attempt')
+        by_question = indexed(read_object(folder/f'{mode}_scores.json'), 'question_sha256')
+        answers = attempt['answers']
+        if by_question.keys() != answers.keys() or any(
+                row.get('sample_index') != 0 or row.get('output_sha256') != text_hash(answers[key]['output'])
+                for key, row in by_question.items()):
+            raise ValueError('Judge scores differ from the executed operand outputs')
+        if sum(row['success'] is True for row in by_question.values()) != report['arms'][mode]['correct']:
+            raise ValueError('Question scores disagree with the complete judge report')
+        scores[mode] = by_question
+    return scores
+def operand_comparison(folders, judge=None):
+    attempts = {mode: operand_attempt(folder, mode) for mode, folder in zip(OPERAND_PROBE_MODES, folders, strict=True)}
+    base = attempts['withheld']
+    shared = {key: value for key, value in base['protocol'].items() if key != 'mode'}
+    questions = sorted(base['episodes'])
+    for attempt in attempts.values():
+        if (attempt['episodes'].keys() != base['episodes'].keys()
+                or {key: value for key, value in attempt['protocol'].items() if key != 'mode'} != shared):
+            raise ValueError('Operand attempts used different checkpoints, splits or environments')
+        keys = ('actor', 'bank', 'snapshot', 'runtime_sha256', 'policy_step', 'variant')
+        if any(any(key not in row or row[key] != base['episodes'][task].get(key) for key in keys)
+               for task, row in attempt['episodes'].items()):
+            raise ValueError('Operand attempts did not restore the same runtime state')
+    scores = operand_scores(judge, attempts) if judge is not None else None
+    result = dict(controls=shared, questions=len(questions), exposure={}, contrasts={})
+    for mode, attempt in attempts.items():
+        result['exposure'][mode] = {key: sum(row['operand_usage'][key] for row in attempt['episodes'].values())
+            for key in ('offered', 'references', 'matched_hints')}
+    for left, right, tier in (('withheld', 'confirmed', 'confirmed'), ('confirmed', 'deployed', 'proposed')):
+        matched = []
+        counts = dict.fromkeys(('matched_eligible', 'neither_eligible', 'opportunity_mismatch'), 0)
+        for task in questions:
+            a, b = (attempts[mode]['episodes'][task]['operand_opportunities'].get(tier) for mode in (left, right))
+            if a is not None and a == b:
+                matched.append(task)
+                counts['matched_eligible'] += 1
+            elif a is None and b is None:
+                counts['neither_eligible'] += 1
+            else:
+                counts['opportunity_mismatch'] += 1
+        row = dict(opportunities=counts, baseline=left, candidate=right)
+        if scores is not None:
+            subsets = {'all_questions': questions}
+            if matched:
+                subsets['matched_eligible_questions'] = matched
+            for name, tasks in subsets.items():
+                row[name] = paired_summary({label: [scores[mode][task] for task in tasks]
+                    for label, mode in (('baseline', left), ('candidate', right))})
+        result['contrasts'][right+'_vs_'+left] = row
+    return result
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('kind', choices=('events', 'paired'))
+    parser.add_argument('kind', choices=('events', 'paired', 'operands'))
     parser.add_argument('--input', type=Path, required=True)
+    parser.add_argument('--confirmed', type=Path)
+    parser.add_argument('--deployed', type=Path)
+    parser.add_argument('--judge', type=Path)
     parser.add_argument('--output', type=Path)
     parser.add_argument('--run', action='store_true')
     args = parser.parse_args(argv)
-    report = (events if args.kind == 'events' else paired)(rows(args.input))
+    if args.kind == 'operands':
+        if args.confirmed is None or args.deployed is None:
+            parser.error('Pass all three completed attempts with --input, --confirmed and --deployed')
+        report = operand_comparison((args.input, args.confirmed, args.deployed), args.judge)
+    else:
+        if args.confirmed is not None or args.deployed is not None or args.judge is not None:
+            parser.error('Operand attempt and judge paths require the operands command')
+        report = (events if args.kind == 'events' else paired)(rows(args.input))
     if args.run:
         if args.output is None:
             parser.error('--run requires a new output file')

@@ -13,6 +13,7 @@ import tempfile
 from control.contracts import publish, relative, strict_json
 RECEIPT = 'baselines/SEARL-official/source.json'
 PREVIOUS = frozenset(('1f3d7ee41522ab4596970488fa7f1b732095ff5c4fc4ee8cc682f8de09f3646c', '8d18f7c5dfe8ba931ae88b8faecd0a937ebe71d441719fd52162233dc3f4e547', 'ad7682f52d38a26be08f17c9ce42e6e83d7551844a46bfe61ca57af4d5edc968', '38bc12079e3ba6b1de9a409b796c81fb42a7d3c002c25121098af94a48e51014', '613b87d6b53dee4f6a3af00ff0b5df53db83ce8930f482c757a5205f60e653f6', 'd7c3ad5c607cfd0523f3ce47581421db4a45fc985b8c1b36b587605e4a4f088a', 'a2f72f1dbdd57173f010c197e7a4dd3f262a9ad44f26af9feb31e7e1e78ad973', '5b0e0c23f4f65163c80d277d90f1ebf90bb7dd0b8806d5cc30bd4d1d43a24f5f'))
+PREVIOUS = PREVIOUS | {'0a9eced4f3b104c8257f4c07d9ea439b6d9f22c024916f55bb51bf86de91173a'}
 RESOURCE_PREVIOUS = {
     'baselines/SEARL-official/environments/README_android.md': '7d64d043586c7c010e3c522ab9b35e854404832dd3cfa92771e24b9c3c5ad054',
     'baselines/SEARL-official/environments/start_emulators.sh': 'f74b21fdfa1cc483f69b7b788b5123cb48a20d9a728d457738745b16f433cabf',
@@ -49,7 +50,7 @@ RESOURCE_PREVIOUS = {
     'baselines/SEARL-official/verl/trainer/config/sft_trainer.yaml': '92d6089028f2479d4005d69b39159a42267cf723e282fb1414b6abfb3766d677',
 }
 PATCHES = {
-    'envs/tool_manager/centralized/central.py': '04d6f5acc944b3279b21ffe8d1cecf70f5f29e65a68cac1e8ec18a5eacb92de3',
+    'envs/tool_manager/centralized/central.py': '489051280539b6307059e0a1628b768adf781a7a4753355759bad4a0336c907c',
     'envs/tool_manager/centralized/retrieval.py': '066ed4a08270fa2aa17411757faa7e0cca40089c402f24f07d976726aa1d4e36',
     'envs/tools/local.py': 'f6fe3503fabf49dc91e5bfff7ef188ef69d72d3673dfdd81d62f832888740cdc',
     'envs/utils/continuation.py': 'a4c01f43f390af4309017b1351e765f235752991c475e3f4f1caca66a6d7eed9',
@@ -59,7 +60,7 @@ PATCHES = {
     'scripts/merger.py': 'f770dc9ae081c8a1ceef6a20ee346d736e9b3205b21469e5197cca28bb564e58',
     'tests/bounds.py': 'd27db85a56b979e67612ba9a300818b9b09dd462652152a08871d88bd7b5e5f1',
     'verl/model_merger/entry.py': 'e26942f1cd1c497a5e89e0a5053d0eee8f1674a5869dc5796ac389e73b944ec0',
-    'verl/trainer/ppo/trainer.py': 'bd9ad73c55129e698a20572c158c745e2019847c4846b22304fa42448fa7db89',
+    'verl/trainer/ppo/trainer.py': '85de33cd7f18d40a5f489312cd78103386bee06a0c914d632051159b208febaf',
     'verl/utils/dataset/vision.py': '15bbbd2d44d81779076ab9948e6fc6c5d987b565ab3f4365d80a46b14e37e71a',
     'verl/utils/fs.py': 'fd8903e04315f70b3da93372df51ce404933aed208b4feb8ae1e9262ecca4e3e',
     'verl/utils/imports.py': 'ef3891fe920c453246be93055e01a5ccd8e01655ef40fcd3796ec64ffdc8e9bb',

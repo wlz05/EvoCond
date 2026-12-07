@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 from control import dynamic, mixing as fusion, identity, relations, stage
 from control.runtime import Runtime, task_identity
-from control.evidence import REFERENCE, new_operands, resolve_arguments
+from control.evidence import OPERAND_PROBE_FORMAT, OPERAND_PROBE_MODES, REFERENCE, new_operands, resolve_arguments
 from tests import runtimes as fixtures
 Backend, PLAN, dispatcher_class = fixtures.Backend, fixtures.PLAN, fixtures.dispatcher_class
 class Encoder:
@@ -94,6 +94,40 @@ class StageTests(unittest.TestCase):
         self.runtime.release_completed()
         self.assertEqual(dynamic.digest(dispatcher.registry), before)
 
+    def test_operand_probe_keeps_the_first_eligible_prefix_and_candidates(self):
+        registry = deepcopy(self.dispatcher.registry)
+        source, target = (registry['aliases'][name] for name in ('add', 'format'))
+        registry['operands'] = new_operands()
+        registry['operands']['targets'][target] = [[source, '/value', 'x']]
+        config = dict(self.config, contextual=dict(self.config['contextual'], variant='dataflow', top_k=4))
+        points, offers, snapshots = [], [], []
+        for mode in OPERAND_PROBE_MODES:
+            folder = self.runtime.root/mode
+            dispatcher = dispatcher_class()(folder/'registry.json', Backend(), initial_registry=registry)
+            control = dict(format=OPERAND_PROBE_FORMAT, mode=mode, split='validation',
+                checkpoint_sha256='a'*64, dataset_sha256='b'*64, protocol_sha256='c'*64,
+                source_sha256='d'*64, environment_sha256='e'*64)
+            runtime = Runtime(config, dispatcher, encoder=Encoder(), probe_root=folder, operand_probe=control)
+            with self.assertRaises(ValueError):
+                runtime.begin('sum and format', PLAN, split='train')
+            episode = runtime.begin('sum and format', PLAN, split='validation')
+            runtime.select(episode)
+            runtime.assistant(episode, 'Fetch the value')
+            call = runtime.observe(episode, 'add', {'value': 91}, version=source, success=True)
+            self.assertEqual(call['call_id'], 'call_1')
+            selection = runtime.select(episode)
+            self.assertEqual(selection['payload_hash'], selection['semantic_payload_hash'])
+            self.assertFalse(runtime.context(episode)['operand_opportunities'])
+            runtime.assistant(episode, 'Use the value')
+            points.append(runtime.context(episode)['operand_opportunities']['confirmed'])
+            offers.append(runtime.context(episode)['operand_counts']['offered'])
+            snapshots.append(runtime.engine.snapshot)
+            runtime.finish(episode)
+            runtime.release_completed()
+            self.assertEqual(runtime.engine.snapshot, snapshots[-1])
+        self.assertEqual(offers, [0, 1, 1])
+        self.assertEqual(points, [points[0]]*3)
+        self.assertEqual(len(set(snapshots)), 1)
     def test_literal_candidates_cross_windows_and_restart_without_becoming_confirmed(self):
         for variant, batches in (('dataflow', 2), ('dataflow', 1), ('explicit', 1)):
             with self.subTest(variant=variant, batches=batches):

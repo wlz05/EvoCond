@@ -1161,11 +1161,19 @@ class CentralizedToolActor:
             config = load_config(runtime_path)
             dispatcher = IsolatedToolDispatcher.from_environment()
             probe_path = getattr(verl_config, 'search_probe_path', None)
+            operand_path = getattr(verl_config, 'operand_probe_path', None)
+            if probe_path and operand_path:
+                raise ValueError('Search and operand probes are separate evaluations')
+            operand = json.loads(Path(operand_path).read_text(encoding='utf-8')) if operand_path else None
+            if operand_path:
+                from control.evidence import operand_probe
+                operand = operand_probe(operand)
+                probe_path = operand_path
             probe_root = Path(probe_path).parent/'runtime' if probe_path else None
             expected = probe_root/'registry.json' if probe_root else Path(config['registry_path'])
             if expected.resolve() != Path(os.environ['SEARL_DYNAMIC_REGISTRY']).resolve():
                 raise ValueError("Runtime registry differs from isolated execution registry")
-            self.method_runtime = Runtime(config, dispatcher, probe_root=probe_root)
+            self.method_runtime = Runtime(config, dispatcher, probe_root=probe_root, operand_probe=operand)
             if config['arm'] in ('searl', 'evocond') and (not self.use_graphrag or self.graphrag_engine is None):
                 raise ValueError("SEARL/EvoCond runtime requires the declared official GraphRAG; no silent fallback")
             self._runtime_sync_graph()
@@ -1338,9 +1346,12 @@ class CentralizedToolActor:
             required.append('graphrag.json')
         if any(not (folder/name).is_file() for name in required):
             raise ValueError('Incomplete paired runtime checkpoint')
-        from control.runtime import verify_checkpoint
+        from control.runtime import checkpoint_digest, verify_checkpoint
         from control.contracts import relative, strict_json
         verify_checkpoint(folder.parent, full=False)
+        operand = self.method_runtime.operand_probe
+        if operand is not None and checkpoint_digest(folder.parent/'checkpoint.json') != operand['checkpoint_sha256']:
+            raise ValueError('Operand probe received a different paired checkpoint')
         state = strict_json((folder/'runtime.json').read_text(encoding='utf-8-sig'), max_text=64*1024*1024)
         graph = nx.read_graphml(folder/'subtasks.graphml')
         self.method_runtime.restore(state)

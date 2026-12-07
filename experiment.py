@@ -23,6 +23,7 @@ from control.runtime import validate_config as validate_runtime
 from control.runtime import execution_context_fingerprint
 from control.runtime import verify_checkpoint
 from control.runtime import FORMAT as RUNTIME_FORMAT
+from control.evidence import OPERAND_PROBE_FORMAT, OPERAND_PROBE_MODES, operand_probe
 from splits import audit, file_digest, rows
 from convert import prepared, validate_official_row, question_hash
 from control.contracts import publish, relative, strict_json
@@ -415,6 +416,18 @@ def search_protocol(path, cell, frozen, root, arm, workspace):
         checkpoint=search.revision(actor/'checkpoint.json'), bank=search.revision(bank/'checkpoint.json'),
         protocol_sha256=canonical_hash(spec)), str(actor)
 
+def operand_protocol(frozen, current, split, mode, resume, environment_hash):
+    from control.stage import BINDING_MODES
+    config = frozen['config']
+    if (config.get('contextual') or {}).get('variant') not in BINDING_MODES:
+        raise ValueError('Operand probes require an explicit or dataflow checkpoint')
+    return operand_probe(dict(format=OPERAND_PROBE_FORMAT, mode=mode, split=split,
+        checkpoint_sha256=file_digest(Path(resume)/'checkpoint.json'),
+        dataset_sha256=file_digest(Path(config['datasets'][split])),
+        protocol_sha256=canonical_hash(frozen), environment_sha256=environment_hash,
+        source_sha256=canonical_hash({key: current['fingerprints'][key]['sha256']
+            for key in ('method_source', 'official_source')})))
+
 def launch_spec(frozen, root, arm, *, stage="train", split="validation", resume=None, attempt="attempt"):
     if stage not in ('train', 'evaluate') or split not in ('validation', 'test'):
         raise ValueError('Declare a training or evaluation stage and its dataset split')
@@ -586,12 +599,16 @@ def main():
     parser.add_argument('--search-probe', help='Prepared fixed-prefix study manifest')
     parser.add_argument('--search-cell', choices=search.CELLS)
     parser.add_argument('--search-adoption', help='Select the new checkpoint branch from a disjoint calibration receipt')
+    parser.add_argument('--operand-probe', choices=OPERAND_PROBE_MODES,
+        help='Replay a frozen operand checkpoint with the chosen hint exposure')
     parser.add_argument("--run", action="store_true")
     parser.add_argument('--workspace', type=Path, default=Path('.'))
     args = parser.parse_args()
     if (args.search_cell and args.search_adoption) or bool(args.search_probe) != bool(args.search_cell or args.search_adoption) or (args.search_probe and
             (args.stage != 'evaluate' or args.split != 'validation' or args.resume or args.allow_test)):
         parser.error('Use --search-probe with one of --search-cell or --search-adoption for validation without --resume')
+    if args.operand_probe and (args.stage != 'evaluate' or not args.resume or args.search_probe):
+        parser.error('--operand-probe requires evaluate and its paired --resume checkpoint')
     workspace = args.workspace.resolve(strict=True)
     root = (workspace/args.root).resolve()
     protocol = root / "protocol.json"
@@ -617,7 +634,7 @@ def main():
         parser.error("Test remains sealed. Explicit --allow-test is required for final evaluation")
     current = freeze(frozen['config'])
     compatible = deepcopy(current)
-    if args.search_probe:
+    if args.search_probe or args.operand_probe:
         for key in ('method_source', 'official_source'):
             compatible['fingerprints'][key] = frozen['fingerprints'][key]
     if compatible != frozen:
@@ -626,6 +643,10 @@ def main():
         raise ValueError("Arm runtime configuration changed after freezing")
     attempt = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     resume = str((workspace/args.resume).resolve()) if args.resume else None
+    if args.operand_probe:
+        from control.stage import BINDING_MODES
+        if (frozen['config'].get('contextual') or {}).get('variant') not in BINDING_MODES:
+            parser.error('--operand-probe requires an explicit or dataflow checkpoint')
     probe, adoption = None, None
     if args.search_probe:
         probe, resume = search_protocol(args.search_probe, args.search_cell or 'new_semantic', frozen, root, args.arm, workspace)
@@ -650,6 +671,17 @@ def main():
         preview.update(command=command, search_report=str(target/'search.jsonl'), search_cell=probe['cell'])
         if adoption:
             preview['search_adoption_sha256'] = probe['adoption_sha256']
+    if args.operand_probe:
+        target = root/args.arm/'operands'/args.split/args.operand_probe/attempt
+        probe_file = target/'protocol.json'
+        command = [arg for arg in command if not arg.startswith(('++ray_init.namespace=', '++trainer.validation_data_dir='))]
+        command.extend(('++actor_rollout_ref.env.operand_probe_path='+json.dumps(str(probe_file)),
+            '++trainer.validation_data_dir='+json.dumps(str(target/'answers')),
+            '++ray_init.namespace='+json.dumps('operand_'+attempt), '++trainer.del_local_ckpt_after_load=false'))
+        env.update(SEARL_DYNAMIC_REGISTRY=str(target/'runtime/registry.json'),
+            RL_FACTORY_SEARCH_CACHE_DIR=str(target/'runtime/searchcache'),
+            LOG_PATH=str(target/'rollout.log'), WANDB_DIR=str(target/'wandb'))
+        preview.update(command=command, operand_mode=args.operand_probe, operand_attempt=str(target))
     print(json.dumps(dict(preview, log=env['LOG_PATH'])))
     if not args.run:
         return
@@ -661,7 +693,7 @@ def main():
         environment_hash = canonical_hash(environment)
         if adoption and adoption['scope']['environment_sha256'] != environment_hash:
             raise ValueError('Search adoption calibration belongs to a different evaluation environment')
-        environment_file = root / "environment.json" if probe is None else target/'environment.json'
+        environment_file = target/'environment.json' if probe is not None or args.operand_probe else root/"environment.json"
         if environment_file.exists():
             if read(environment_file) != environment:
                 raise ValueError("GPU/dependency environment changed between arms or attempts")
@@ -670,12 +702,22 @@ def main():
         if probe is not None:
             probe['environment_sha256'] = environment_hash
             write_new(probe_file, probe)
+        if args.operand_probe:
+            write_new(probe_file, operand_protocol(frozen, current, args.split, args.operand_probe, resume, environment_hash))
         write_new(record, {"command": command, "stage": args.stage, "split": args.split,
                            "protocol_sha256": canonical_hash(frozen),
                            "resume": args.resume if probe is None else Path(resume).relative_to(workspace).as_posix(),
                            "environment_sha256": environment_hash})
         result = subprocess.run(command, cwd=frozen["config"]["official_root"], env=env, check=False)
         write_new(record.with_suffix(".result.json"), {"exit_code": result.returncode})
+        if args.operand_probe and result.returncode == 0:
+            exports = sorted((target/'answers').glob('*.jsonl'))
+            if len(exports) != 1:
+                raise ValueError('Operand probe requires exactly one validation export')
+            write_new(target/'complete.json', dict(protocol_sha256=file_digest(probe_file),
+                answers=exports[0].relative_to(target).as_posix(), answers_sha256=file_digest(exports[0]),
+                outcomes_sha256=file_digest(target/'runtime/outcomes.jsonl'),
+                questions=frozen['split_audit']['datasets'][args.split]['rows']))
         raise SystemExit(result.returncode)
 if __name__ == "__main__":
     main()

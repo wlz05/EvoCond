@@ -233,7 +233,7 @@ def recovery(history):
     query = next((r["content"] for r in reversed(history) if r["role"] == "user"), "")
     return Controller().decide(query, visible, [])
 class Runtime:
-    def __init__(self, config, dispatcher, *, encoder=None, probe_root=None):
+    def __init__(self, config, dispatcher, *, encoder=None, probe_root=None, operand_probe=None):
         from control.binding import validate_strategy, validate_credit
         validate_strategy(config.get('binding_strategy', 'reject'), enabled=bool(config.get('value_contracts', False)))
         validate_credit(config.get('binding_credit', 'native_only'))
@@ -248,6 +248,13 @@ class Runtime:
             raise ValueError("Declare an explicit teacher policy scope")
         self.config = deepcopy(config)
         self.arm, self.root = config["arm"], Path(config["root"]).resolve()
+        self.operand_probe = None
+        if operand_probe is not None:
+            from control.evidence import operand_probe as validate_probe
+            from control.stage import BINDING_MODES
+            if probe_root is None or (config.get('contextual') or {}).get('variant') not in BINDING_MODES:
+                raise ValueError('Operand probes require an isolated operand-memory runtime')
+            self.operand_probe = validate_probe(operand_probe)
         if probe_root is not None:
             if self.root == Path(probe_root).resolve() or not config.get('contextual'):
                 raise ValueError('Search probe requires an isolated contextual runtime')
@@ -339,6 +346,8 @@ class Runtime:
         self.healthy()
         if split not in ("train", "validation", "test") or not isinstance(question, str) or not question.strip():
             raise ValueError("Rollout needs visible question and explicit split")
+        if self.operand_probe is not None and split != self.operand_probe['split']:
+            raise ValueError('Operand probe only accepts its frozen evaluation split')
         identity = uuid.uuid4().hex if episode_id is None else episode_id
         if not isinstance(identity, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", identity) or identity in self.contexts:
             raise ValueError("Invalid or reused rollout identity")
@@ -446,6 +455,9 @@ class Runtime:
         if 'operand_counts' in context:
             selection = context['selection_cache'].get(context['assistant_turn'], {})
             context['operand_counts']['offered'] += len(selection.get('operand_hints', []))
+            if self.operand_probe is not None:
+                for tier, receipt in selection.get('operand_opportunities', {}).items():
+                    context['operand_opportunities'].setdefault(tier, receipt)
         context.update(assistant_turn=context.get('assistant_turn', 0)+1,
             history=context['history']+[dict(role='assistant', content=response)], last_subtask=subtask)
     def select(self, identity, *, top_k=3):
@@ -639,7 +651,9 @@ class Runtime:
             ledger_result = result if execution_result is None else execution_result
             available = len(json.dumps(ledger_result, ensure_ascii=False, allow_nan=False).encode()) <= 60000
             actual_arguments = arguments if arguments is not None else {}
-            record = call_record(uuid.uuid4().hex, name, version, success, actual_arguments,
+            # Stabilize visible references across paired diagnostic runs.
+            call_id = (f'call_{len(context["calls"])+1}' if self.operand_probe is not None else uuid.uuid4().hex)
+            record = call_record(call_id, name, version, success, actual_arguments,
                 ledger_result if available else None, bindings, result_available=available)
             subtask, plan = context['last_subtask'], context['plan']
             if success and version and plan and subtask in {task['id'] for task in subtasks.ready(plan)}:
@@ -721,6 +735,9 @@ class Runtime:
             outcome['operand_usage'] = context['operand_counts']
         if 'operand_policy' in context:
             outcome['operand_policy'] = context['operand_policy']
+        if self.operand_probe is not None:
+            outcome['operand_probe'] = self.operand_probe
+            outcome['operand_opportunities'] = context['operand_opportunities']
         with self.lock, (self.root/'outcomes.jsonl').open('a', encoding='utf-8') as stream:
             stream.write(json.dumps(outcome, sort_keys=True, allow_nan=False)+'\n')
         # Append-only evidence survives release_completed(); it does not mutate memory.

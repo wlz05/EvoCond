@@ -95,6 +95,11 @@ class StudyTests(unittest.TestCase):
         expected = {'evocond': 'full', 'references': 'references', 'explicit': 'explicit', 'dataflow': 'dataflow'}
         jobs = study.inventory(values)['jobs']
         self.assertEqual(len({row['shared_inputs'] for row in jobs.values()}), 1)
+        for baseline, cadence in (('searl', 1), ('pace', 2)):
+            config = values[f'{baseline}/seed42']
+            self.assertTrue(config['design']['native'])
+            self.assertEqual(config['design']['actor_batches'], cadence)
+            self.assertNotIn('contextual', config)
         for condition, variant in expected.items():
             config = values[f'{condition}/seed42']
             self.assertEqual(config['design']['actor_batches'], 2)

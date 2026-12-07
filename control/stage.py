@@ -151,6 +151,8 @@ class Engine:
         base = context['task_id']
         if self.operand_mode:
             context['operand_counts'] = dict(offered=0, references=0, matched_hints=0)
+        if self.runtime.operand_probe is not None:
+            context['operand_opportunities'] = {}
         if self.operand_inference:
             train = context['split'] == 'train'
             # Keep every rollout and revisit of a base question in one exposure arm.
@@ -306,8 +308,23 @@ class Engine:
         if self.operand_mode:
             output['note'] = evidence.REFERENCE_NOTE
             visible = context.get('operand_policy', {}).get('show_proposals', False)
-            output['operand_hints'] = evidence.operands(self.registry['operands'], registry['semantic'],
+            operand_probe = self.runtime.operand_probe
+            hints = evidence.operands(self.registry['operands'], registry['semantic'],
                 output['schemas'], context['calls'], allow_proposals=visible) if self.operand_memory else []
+            if operand_probe is not None:
+                # Record eligibility before revealing or suppressing either tier.
+                output['operand_opportunities'] = {}
+                for hint in hints:
+                    tier = hint.get('status', 'confirmed')
+                    if tier not in context['operand_opportunities'] and tier not in output['operand_opportunities']:
+                        output['operand_opportunities'][tier] = dict(turn=turn,
+                            prefix_sha256=dynamic.digest([context['history'], context['calls']]),
+                            candidates_sha256=dynamic.digest(output['schemas']))
+                if operand_probe['mode'] == 'withheld':
+                    hints = []
+                elif operand_probe['mode'] == 'confirmed':
+                    hints = [hint for hint in hints if hint.get('status') != 'proposed']
+            output['operand_hints'] = hints
             if output['operand_hints']:
                 hints = json.dumps(output['operand_hints'], separators=(',', ':')).replace('<', '\\u003c').replace('>', '\\u003e')
                 if any(row.get('status') == 'proposed' for row in output['operand_hints']):

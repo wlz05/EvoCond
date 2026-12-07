@@ -13,7 +13,7 @@ SUITES = {
     'main': ('searl', 'pace', 'evocond'),
     'ablation': ('evocond', 'semantic', 'pooled', 'global', 'identity', 'fixed', 'raw'),
     'statistics': ('evocond', 'simple', 'bernstein'),
-    'dataflow': ('evocond', 'references', 'explicit', 'dataflow'),
+    'dataflow': ('searl', 'pace', 'evocond', 'references', 'explicit', 'dataflow'),
 }
 CHANGES = {
     'evocond': {}, 'semantic': {'variant': 'semantic', 'fixed_alpha': 0.0},

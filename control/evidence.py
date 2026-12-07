@@ -290,6 +290,17 @@ def publish_operands(memory, explicit, witnesses, limit):
         new_confirmed_links=len(confirmed-known), confirmed_proposals=len(confirmed & proposed),
         proposals=len(retained_proposals), pending=sum(map(len, result['pending'].values())))
     return result, report
+OPERAND_PROBE_FORMAT = 'evocond_operand_probe_v1'
+OPERAND_PROBE_MODES = ('withheld', 'confirmed', 'deployed')
+def operand_probe(value):
+    controls = ('checkpoint_sha256', 'dataset_sha256', 'protocol_sha256', 'source_sha256', 'environment_sha256')
+    if (not isinstance(value, dict) or set(value) != {'format', 'mode', 'split', *controls}
+            or value['format'] != OPERAND_PROBE_FORMAT or value['mode'] not in OPERAND_PROBE_MODES
+            or value['split'] not in ('validation', 'test')
+            or any(not isinstance(value[key], str) or not re.fullmatch('[a-f0-9]{64}', value[key])
+                   for key in controls)):
+        raise ValueError('Invalid frozen operand probe controls')
+    return dict(value)
 def operands(memory, tools, schemas, ledger, *, allow_proposals=False):
     'Offer one unambiguous live operand per visible tool.'
     available = {}

@@ -146,8 +146,15 @@ def aggregate(path):
             cells += ('explicit',)
             weights = {name: (*coefficients, 0) for name, coefficients in weights.items()}
             weights['literal_bootstrap_vs_explicit'] = (0, 0, 1, -1)
+            weights['explicit_vs_references'] = (0, -1, 0, 1)
+        for baseline in ('searl', 'pace'):
+            if baseline in output:
+                weights = {name: (*coefficients, 0) for name, coefficients in weights.items()}
+                weights['dataflow_vs_'+baseline] = tuple(
+                    1 if cell == 'dataflow' else 0 for cell in cells)+(-1,)
+                cells += (baseline,)
         result['operand_comparison'] = dict(metric='pass_at_one_accuracy_difference', unit='fraction',
-            cells=list(cells), seed_unit='independent_training_run',
+            cells=list(cells), seed_unit='independent_training_run', comparison='independently_trained_conditions',
             coefficients={name: dict(zip(cells, values)) for name, values in weights.items()},
             benchmarks=effects(output, cells, weights))
     return result
