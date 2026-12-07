@@ -11,7 +11,7 @@ import unittest
 from types import SimpleNamespace
 from control.binding import prepare, apply_rewrites, response_loss_mask
 from control.runtime import Runtime, execution_context_fingerprint, schemas
-from control.evidence import REFERENCE
+from control.evidence import REFERENCE, SOURCE_TRACE_FORMAT, call_record
 from tests import runtimes as fixture
 from tests.checkout import official_root
 import binding as audit_script
@@ -214,6 +214,24 @@ class BindingRuntimeTests(unittest.TestCase):
         result = asyncio.run(scope[method.name](utils, 0, [[1], [2], [3, 4], [5], [6]], None, actor))
         self.assertEqual(result['loss_mask'], [1, 0, 0, 0, 0, 1])
 class DiagnosticTests(unittest.TestCase):
+    def test_shared_input_mining_preserves_equal_values_and_excludes_late_sources(self):
+        calls = [
+            call_record('one', 'lookup', 'a'*64, True, {'customer': 'acct'}, {'id': 'right'}),
+            call_record('two', 'profile', 'b'*64, True, {'owner': 'acct'}, {'id': 'wrong', 'echo': 'right'}),
+            call_record('three', 'later', 'c'*64, True, {'owner': 'acct'}, {'id': 'third'}),
+            call_record('four', 'track', 'd'*64, True, {'order': 'right'}, {'status': 'delivered'}),
+        ]
+        result = audit_script.source_pairs('e'*64, dict(format=SOURCE_TRACE_FORMAT,
+            status='observed', calls=calls, consumers=[dict(index=3, frontier=2)]))
+        distinct, = result['distinct']
+        equal, = result['equal']
+        self.assertEqual(distinct['consumer'], dict(tool_version='d'*64, occurrence=1, argument='order'))
+        self.assertEqual([row['value'] for row in distinct['sources']], ['right', 'wrong'])
+        self.assertEqual([row['value'] for row in equal['sources']], ['right', 'right'])
+        self.assertEqual([row['shared_input'] for row in distinct['sources']], ['/customer', '/owner'])
+        self.assertNotIn('result', distinct)
+        self.assertNotIn('correct', distinct)
+        self.assertNotIn('decoy', distinct)
     def receipt(self, task='base'):
         controls = {k: 'a'*64 for k in ('policy_hash', 'prefix_hash', 'candidate_hash', 'environment_hash', 'budget_hash')}
         cells = {k: {'executed': True, 'success': k.endswith('rebind'), 'controls': deepcopy(controls),

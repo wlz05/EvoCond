@@ -4,19 +4,25 @@
 'Read real binding events or externally collected paired diagnostic receipts.'
 import argparse
 from collections import Counter, defaultdict
+from itertools import combinations, islice, product
 import json
 from pathlib import Path
 import random
 import re
 from control.binding import FORMAT
 from control.contracts import relative, strict_json
-from control.evidence import OPERAND_PROBE_MODES, SOURCE_ARMS, SOURCE_UNSCORED, canonical_hash, operand_probe, source_cases
+from control.evidence import OPERAND_PROBE_MODES, SOURCE_ARMS, SOURCE_TRACE_FORMAT, SOURCE_UNSCORED
+from control.evidence import _fields, _pointer, canonical_hash, operand_probe, source_cases, validate_record
 from control.outcomes import FORMAT as OUTCOME_FORMAT
 from bootstrap import artifact_rows
+from convert import question_hash
 from judge import digest, text_hash
 from report import paired_summary
 from splits import file_digest
 CELLS = ('semantic.reject', 'semantic.rebind', 'structural.reject', 'structural.rebind')
+SOURCE_CANDIDATES = 'evocond_source_candidates_v1'
+SOURCE_FIELD_LIMIT = 24
+SOURCE_PAIR_LIMIT = 8
 def rows(path):
     yield from artifact_rows(path)
 def events(records):
@@ -143,6 +149,93 @@ def operand_attempt(folder, mode):
                            for key in ('prefix_sha256', 'candidates_sha256'))):
                 raise ValueError('Invalid first eligible turn')
     return dict(protocol=protocol, complete=complete, answers=answers, episodes=episodes)
+def source_pairs(task, trace):
+    'Use pre-decision executions to propose unlabeled shared-input pairs.'
+    if (not isinstance(trace, dict) or set(trace) != {'format', 'status', 'calls', 'consumers'}
+            or trace['format'] != SOURCE_TRACE_FORMAT or trace['status'] not in ('observed', 'revised')
+            or not isinstance(trace['calls'], list) or not isinstance(trace['consumers'], list)):
+        raise ValueError('Missing trusted source trace; collect it with the frozen checkpoint')
+    if trace['status'] == 'revised' and (trace['calls'] or trace['consumers']):
+        raise ValueError('A revised question cannot supply a stable source trace')
+    ledger, seen = trace['calls'], set()
+    occurrences = Counter()
+    producers = []
+    for call in ledger:
+        validate_record(call)
+        if call['call_id'] in seen:
+            raise ValueError('Duplicate invocation identity in source trace')
+        seen.add(call['call_id'])
+        version = call['tool_version']
+        occurrences[version] += 1
+        source = None
+        if version is not None and call['success'] and call['result_available']:
+            arguments = list(islice(_fields(call['arguments'], arrays=True), SOURCE_FIELD_LIMIT))
+            outputs = [(path, value_hash, _pointer(call['result'], path)) for path, value_hash in
+                islice(_fields(call['result'], arrays=True), SOURCE_FIELD_LIMIT)]
+            source = dict(arguments=arguments, outputs=outputs, name=call['name'])
+        producers.append((dict(tool_version=version, occurrence=occurrences[version]), source))
+    found = {'distinct': [], 'equal': []}
+    last = -1
+    for target in trace['consumers']:
+        if (not isinstance(target, dict) or set(target) != {'index', 'frontier'}
+                or any(type(target[key]) is not int for key in target)
+                or not 0 <= target['frontier'] <= target['index'] < len(ledger) or target['index'] <= last):
+            raise ValueError('Invalid ordered consumer decision frontier')
+        last = target['index']
+        consumer = ledger[last]
+        if not consumer['success'] or not consumer['result_available'] or consumer['tool_version'] is None:
+            continue
+        ready = [(key, source) for key, source in producers[:target['frontier']] if source is not None]
+        prefix = canonical_hash([row['sha256'] for row in ledger[:target['frontier']]])
+        for (left, a), (right, b) in combinations(ready, 2):
+            shared = sorted((p, q, h) for p, h in a['arguments'] for q, k in b['arguments'] if h == k)
+            if not shared:
+                continue
+            left_input, right_input, shared_hash = shared[0]
+            for field, observed in sorted(consumer['arguments'].items()):
+                if type(observed) not in (str, int, float) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,127}', field):
+                    continue
+                observed_hash = canonical_hash(observed)
+                for (p, h, value), (q, k, other) in product(a['outputs'], b['outputs']):
+                    if type(value) is not type(other) or observed_hash not in (h, k):
+                        continue
+                    kind = 'equal' if h == k else 'distinct'
+                    if len(found[kind]) >= SOURCE_PAIR_LIMIT:
+                        continue
+                    sources = [
+                        dict(name=a['name'], selector=dict(left, path=p), value=value, shared_input=left_input),
+                        dict(name=b['name'], selector=dict(right, path=q), value=other, shared_input=right_input),
+                    ]
+                    # The packet gives neither producer the role of the observed operand.
+                    sources.sort(key=lambda row: (row['selector']['tool_version'], row['selector']['occurrence']))
+                    item = dict(task_id=task, kind=kind, consumer=dict(producers[last][0], argument=field),
+                        consumer_name=consumer['name'], sources=sources, shared_input_sha256=shared_hash,
+                        decision_prefix_sha256=prefix)
+                    found[kind].append(dict(item, candidate_sha256=canonical_hash(item)))
+    return found
+def mine_sources(folder):
+    attempt = operand_attempt(folder, 'withheld')
+    protocol, episodes, answers = (attempt[key] for key in ('protocol', 'episodes', 'answers'))
+    if protocol.get('collect_source_traces') is not True:
+        raise ValueError('This attempt has no trusted call ledger; collect source traces with the selected checkpoint')
+    questions, candidates = {}, []
+    coverage = Counter()
+    for task, row in sorted(episodes.items()):
+        trace = row.get('source_trace')
+        pairs = source_pairs(task, trace)
+        for kind, items in pairs.items():
+            if items:
+                coverage[kind+'_questions'] += 1
+                candidates.extend(items)
+        if any(pairs.values()):
+            question = answers[task].get('question')
+            if not isinstance(question, str) or question_hash(question) != task:
+                raise ValueError('Source trace question differs from the frozen answer export')
+            questions[task] = question
+        else:
+            coverage['revised_questions' if trace['status'] == 'revised' else 'no_pair_questions'] += 1
+    return dict(format=SOURCE_CANDIDATES, controls=protocol, trace_sha256=attempt['complete']['outcomes_sha256'],
+        scheduled=len(episodes), coverage=dict(coverage), questions=questions, candidates=candidates)
 def operand_scores(folder, attempts):
     protocol = read_object(folder/'judge_protocol.json')
     report = read_object(folder/'judge_report.json')
@@ -248,7 +341,7 @@ def source_comparison(folder):
     return dict(format='evocond_source_comparison_v1', controls=protocol, scheduled=len(cases), groups=dict(grouped))
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('kind', choices=('events', 'paired', 'operands', 'sources'))
+    parser.add_argument('kind', choices=('events', 'paired', 'operands', 'sources', 'mine'))
     parser.add_argument('--input', type=Path, required=True)
     parser.add_argument('--confirmed', type=Path)
     parser.add_argument('--deployed', type=Path)
@@ -263,8 +356,12 @@ def main(argv=None):
     else:
         if args.confirmed is not None or args.deployed is not None or args.judge is not None:
             parser.error('Operand attempt and judge paths require the operands command')
-        report = source_comparison(args.input) if args.kind == 'sources' else (
-            events if args.kind == 'events' else paired)(rows(args.input))
+        if args.kind == 'sources':
+            report = source_comparison(args.input)
+        elif args.kind == 'mine':
+            report = mine_sources(args.input)
+        else:
+            report = (events if args.kind == 'events' else paired)(rows(args.input))
     if args.run:
         if args.output is None:
             parser.error('--run requires a new output file')
