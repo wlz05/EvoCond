@@ -416,7 +416,8 @@ def search_protocol(path, cell, frozen, root, arm, workspace):
         checkpoint=search.revision(actor/'checkpoint.json'), bank=search.revision(bank/'checkpoint.json'),
         protocol_sha256=canonical_hash(spec)), str(actor)
 
-def operand_protocol(frozen, current, split, mode, resume, environment_hash, source_manifest=None):
+def operand_protocol(frozen, current, split, mode, resume, environment_hash, source_manifest=None,
+                     collect_source_traces=False):
     from control.stage import BINDING_MODES
     config = frozen['config']
     if (config.get('contextual') or {}).get('variant') not in BINDING_MODES:
@@ -429,6 +430,8 @@ def operand_protocol(frozen, current, split, mode, resume, environment_hash, sou
             for key in ('method_source', 'official_source')}))
     if source_manifest is not None:
         protocol['source_cases_sha256'] = canonical_hash(source_manifest)
+    if collect_source_traces:
+        protocol['collect_source_traces'] = True
     return operand_probe(protocol)
 
 def launch_spec(frozen, root, arm, *, stage="train", split="validation", resume=None, attempt="attempt"):
@@ -605,6 +608,8 @@ def main():
     parser.add_argument('--operand-probe', choices=OPERAND_PROBE_MODES,
         help='Replay a frozen operand checkpoint with the chosen hint exposure')
     parser.add_argument('--source-probe', help='Annotated source pairs for the withheld operand evaluation')
+    parser.add_argument('--collect-source-traces', action='store_true',
+        help='Record structured call evidence from a hints-withheld evaluation')
     parser.add_argument("--run", action="store_true")
     parser.add_argument('--workspace', type=Path, default=Path('.'))
     args = parser.parse_args()
@@ -615,6 +620,8 @@ def main():
         parser.error('--operand-probe requires evaluate and its paired --resume checkpoint')
     if args.source_probe and args.operand_probe != 'withheld':
         parser.error('--source-probe requires --operand-probe withheld')
+    if args.collect_source_traces and (args.operand_probe != 'withheld' or args.source_probe):
+        parser.error('--collect-source-traces requires a separate --operand-probe withheld evaluation')
     workspace = args.workspace.resolve(strict=True)
     root = (workspace/args.root).resolve()
     protocol = root / "protocol.json"
@@ -697,6 +704,8 @@ def main():
         preview.update(command=command, operand_mode=args.operand_probe, operand_attempt=str(target))
         if source_manifest is not None:
             preview['source_cases'] = len(source_manifest['cases'])
+        if args.collect_source_traces:
+            preview['collect_source_traces'] = True
     print(json.dumps(dict(preview, log=env['LOG_PATH'])))
     if not args.run:
         return
@@ -721,7 +730,7 @@ def main():
             if source_manifest is not None:
                 write_new(target/'sources.json', source_manifest)
             write_new(probe_file, operand_protocol(frozen, current, args.split, args.operand_probe,
-                resume, environment_hash, source_manifest))
+                resume, environment_hash, source_manifest, args.collect_source_traces))
         write_new(record, {"command": command, "stage": args.stage, "split": args.split,
                            "protocol_sha256": canonical_hash(frozen),
                            "resume": args.resume if probe is None else Path(resume).relative_to(workspace).as_posix(),

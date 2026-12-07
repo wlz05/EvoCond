@@ -257,6 +257,7 @@ class Runtime:
                 raise ValueError('Operand probes require an isolated operand-memory runtime')
             self.operand_probe = validate_probe(operand_probe)
         self.source_cases = {}
+        self.collect_source_traces = (self.operand_probe or {}).get('collect_source_traces', False)
         source_hash = (self.operand_probe or {}).get('source_cases_sha256')
         if source_hash is not None or source_manifest is not None:
             from control.evidence import canonical_hash, source_cases
@@ -448,6 +449,10 @@ class Runtime:
         context["history"].append({"role": "user", "content": question})
         context["invocations"], context["selected_versions"] = [], {}
         context['calls'] = []
+        if self.collect_source_traces or self.source_cases:
+            context['source_revised'] = True
+            for key in ('source_trace_frontier', 'source_trace_consumers', 'source_shadow', 'source_anchor'):
+                context.pop(key, None)
         context.pop('subtask_feedback', None)
         context['last_subtask'], context['plan_error'] = None, None
         if self.engine:
@@ -464,6 +469,8 @@ class Runtime:
         if 'operand_counts' in context:
             selection = context['selection_cache'].get(context['assistant_turn'], {})
             context['operand_counts']['offered'] += len(selection.get('operand_hints', []))
+            if self.collect_source_traces and selection and not context.get('source_revised'):
+                context['source_trace_frontier'] = (context['assistant_turn'], len(context['calls']))
             if self.operand_probe is not None:
                 for tier, receipt in selection.get('operand_opportunities', {}).items():
                     context['operand_opportunities'].setdefault(tier, receipt)
@@ -678,7 +685,13 @@ class Runtime:
                 relation_context=deepcopy(context.get('relation_context')))
             updates.update(plan=plan, invocations=context['invocations']+[invocation], calls=context['calls']+[record])
             case = self.source_cases.get(context['task_id']) if source_consumer else None
-            if case is not None and version == case['consumer']['tool_version'] and 'source_anchor' not in context:
+            if source_consumer and self.collect_source_traces and not context.get('source_revised'):
+                turn, frontier = context.get('source_trace_frontier', (None, None))
+                if turn == context['assistant_turn']-1:
+                    updates['source_trace_consumers'] = [*context.get('source_trace_consumers', []),
+                        dict(index=len(context['calls']), frontier=frontier)]
+            if (case is not None and version == case['consumer']['tool_version']
+                    and 'source_anchor' not in context and not context.get('source_revised')):
                 from control.evidence import source_anchor
                 turn, frontier, hints = context.get('source_shadow', (None, None, []))
                 anchor = source_anchor(case, record, context['calls'], context['dispatcher'].registry,
@@ -756,6 +769,11 @@ class Runtime:
         if self.operand_probe is not None:
             outcome['operand_probe'] = self.operand_probe
             outcome['operand_opportunities'] = context['operand_opportunities']
+        if self.collect_source_traces:
+            from control.evidence import SOURCE_TRACE_FORMAT
+            revised = context.get('source_revised', False)
+            outcome['source_trace'] = dict(format=SOURCE_TRACE_FORMAT, status='revised' if revised else 'observed',
+                calls=[] if revised else context['calls'], consumers=context.get('source_trace_consumers', []))
         case = self.source_cases.get(context['task_id'])
         if case is not None:
             from control.evidence import replay_source

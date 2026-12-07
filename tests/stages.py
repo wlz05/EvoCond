@@ -109,6 +109,8 @@ class StageTests(unittest.TestCase):
             control = dict(format=OPERAND_PROBE_FORMAT, mode=mode, split='validation',
                 checkpoint_sha256='a'*64, dataset_sha256='b'*64, protocol_sha256='c'*64,
                 source_sha256='d'*64, environment_sha256='e'*64)
+            if mode == 'withheld':
+                control['collect_source_traces'] = True
             runtime = Runtime(config, dispatcher, encoder=Encoder(), probe_root=folder, operand_probe=control)
             with self.assertRaises(ValueError):
                 runtime.begin('sum and format', PLAN, split='train')
@@ -124,7 +126,16 @@ class StageTests(unittest.TestCase):
             points.append(runtime.context(episode)['operand_opportunities']['confirmed'])
             offers.append(runtime.context(episode)['operand_counts']['offered'])
             snapshots.append(runtime.engine.snapshot)
+            target = dispatcher.registry['aliases']['format']
+            runtime.observe(episode, 'format', 92, version=target, success=True,
+                arguments={'x': 91, 'y': 1}, source_consumer=True)
             runtime.finish(episode)
+            outcome = json.loads((folder/'outcomes.jsonl').read_text(encoding='utf-8'))
+            if mode == 'withheld':
+                self.assertEqual(outcome['source_trace']['consumers'], [{'index': 1, 'frontier': 1}])
+                self.assertEqual(outcome['source_trace']['calls'][0]['result'], {'value': 91})
+            else:
+                self.assertNotIn('source_trace', outcome)
             runtime.release_completed()
             self.assertEqual(runtime.engine.snapshot, snapshots[-1])
         self.assertEqual(offers, [0, 1, 1])

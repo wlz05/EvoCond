@@ -293,6 +293,7 @@ def publish_operands(memory, explicit, witnesses, limit):
 OPERAND_PROBE_FORMAT = 'evocond_operand_probe_v1'
 OPERAND_PROBE_MODES = ('withheld', 'confirmed', 'deployed')
 SOURCE_PROBE_FORMAT = 'evocond_source_probe_v1'
+SOURCE_TRACE_FORMAT = 'evocond_source_trace_v1'
 SOURCE_ARMS = ('correct', 'decoy')
 SOURCE_UNSCORED = ('consumer_not_reached', 'natural_call_failed', 'decision_not_observed', 'source_not_observed',
     'shared_input_mismatch',
@@ -300,11 +301,17 @@ SOURCE_UNSCORED = ('consumer_not_reached', 'natural_call_failed', 'decision_not_
     'replay_failed', 'natural_replay_changed', 'correct_oracle_failed')
 def operand_probe(value):
     controls = ('checkpoint_sha256', 'dataset_sha256', 'protocol_sha256', 'source_sha256', 'environment_sha256')
+    fields = {'format', 'mode', 'split'}
+    if isinstance(value, dict) and 'collect_source_traces' in value:
+        if (value.get('mode') != 'withheld' or value['collect_source_traces'] is not True
+                or 'source_cases_sha256' in value):
+            raise ValueError('Collect source traces in a separate hints-withheld attempt')
+        fields.add('collect_source_traces')
     if isinstance(value, dict) and 'source_cases_sha256' in value:
         if value.get('mode') != 'withheld':
             raise ValueError('Source substitution uses the hints-withheld trajectory')
         controls += ('source_cases_sha256',)
-    if (not isinstance(value, dict) or set(value) != {'format', 'mode', 'split', *controls}
+    if (not isinstance(value, dict) or set(value) != fields.union(controls)
             or value['format'] != OPERAND_PROBE_FORMAT or value['mode'] not in OPERAND_PROBE_MODES
             or value['split'] not in ('validation', 'test')
             or any(not isinstance(value[key], str) or not re.fullmatch('[a-f0-9]{64}', value[key])
