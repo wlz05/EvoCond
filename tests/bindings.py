@@ -11,7 +11,7 @@ import unittest
 from types import SimpleNamespace
 from control.binding import prepare, apply_rewrites, response_loss_mask
 from control.runtime import Runtime, execution_context_fingerprint, schemas
-from control.evidence import REFERENCE, SOURCE_TRACE_FORMAT, call_record
+from control.evidence import REFERENCE, SOURCE_TRACE_FORMAT, call_record, source_anchor
 from tests import runtimes as fixture
 from tests.checkout import official_root
 import binding as audit_script
@@ -214,24 +214,52 @@ class BindingRuntimeTests(unittest.TestCase):
         result = asyncio.run(scope[method.name](utils, 0, [[1], [2], [3, 4], [5], [6]], None, actor))
         self.assertEqual(result['loss_mask'], [1, 0, 0, 0, 0, 1])
 class DiagnosticTests(unittest.TestCase):
-    def test_shared_input_mining_preserves_equal_values_and_excludes_late_sources(self):
+    def source_pairs(self):
         calls = [
-            call_record('one', 'lookup', 'a'*64, True, {'customer': 'acct'}, {'id': 'right'}),
-            call_record('two', 'profile', 'b'*64, True, {'owner': 'acct'}, {'id': 'wrong', 'echo': 'right'}),
+            call_record('one', 'lookup', 'a'*64, True, {'a_limit': 1, 'customer': 'acct'}, {'id': 'right'}),
+            call_record('two', 'profile', 'b'*64, True, {'a_limit': 1, 'owner': 'acct'}, {'id': 'wrong', 'echo': 'right'}),
             call_record('three', 'later', 'c'*64, True, {'owner': 'acct'}, {'id': 'third'}),
             call_record('four', 'track', 'd'*64, True, {'order': 'right'}, {'status': 'delivered'}),
         ]
-        result = audit_script.source_pairs('e'*64, dict(format=SOURCE_TRACE_FORMAT,
+        return audit_script.source_pairs('e'*64, dict(format=SOURCE_TRACE_FORMAT,
             status='observed', calls=calls, consumers=[dict(index=3, frontier=2)]))
+    def test_shared_input_mining_preserves_equal_values_and_excludes_late_sources(self):
+        result = self.source_pairs()
         distinct, = result['distinct']
         equal, = result['equal']
         self.assertEqual(distinct['consumer'], dict(tool_version='d'*64, occurrence=1, argument='order'))
         self.assertEqual([row['value'] for row in distinct['sources']], ['right', 'wrong'])
         self.assertEqual([row['value'] for row in equal['sources']], ['right', 'right'])
-        self.assertEqual([row['shared_input'] for row in distinct['sources']], ['/customer', '/owner'])
+        self.assertEqual([row['paths'] for row in distinct['shared_inputs']], [['/a_limit', '/a_limit'], ['/customer', '/owner']])
         self.assertNotIn('result', distinct)
         self.assertNotIn('correct', distinct)
         self.assertNotIn('decoy', distinct)
+    def test_sealing_uses_independent_values_and_rejects_a_reversed_or_equal_pair(self):
+        pairs, task = self.source_pairs(), 'e'*64
+        option, = pairs['distinct']
+        equal, = pairs['equal']
+        controls = dict(split='validation', checkpoint_sha256='a'*64, dataset_sha256='b'*64)
+        packet = dict(controls=controls, trace_sha256='c'*64, candidates=[option, equal])
+        review = dict(correct_index=0, correct='/expected_order', decoy='/other_order',
+            shared_input=dict(paths=['/customer', '/owner'], truth='/account'),
+            oracle=dict(path='/status', truth='/verified_status'))
+        gold = dict(reviews={option['candidate_sha256']: review})
+        truth = {task: dict(expected_order='right', other_order='wrong', account='acct', verified_status='in_transit')}
+        receipt = audit_script.seal_source_cases(packet, gold, truth, gold_hash='d'*64, truth_hash='f'*64)
+        self.assertEqual(receipt['cases'][task]['oracle'], {'path': '/status', 'equals': 'in_transit'})
+        self.assertEqual(receipt['cases'][task]['shared_input'], {'correct': '/customer', 'decoy': '/owner'})
+        self.assertEqual(receipt['preparation']['checkpoint_sha256'], controls['checkpoint_sha256'])
+        producers = [
+            call_record('one', 'lookup', 'a'*64, True, {'customer': 'acct'}, {'id': 'changed'}),
+            call_record('two', 'profile', 'b'*64, True, {'owner': 'acct'}, {'id': 'wrong'}),
+        ]
+        consumer = call_record('three', 'track', 'd'*64, True, {'order': 'right'}, {'status': 'delivered'})
+        replay = source_anchor(receipt['cases'][task], consumer, producers, {}, [], frontier=2)
+        self.assertEqual(replay['status'], 'reviewed_values_changed')
+        for identity, index in ((option['candidate_sha256'], 1), (equal['candidate_sha256'], 0)):
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                audit_script.seal_source_cases(packet, dict(reviews={identity: dict(review, correct_index=index)}),
+                    truth, gold_hash='d'*64, truth_hash='f'*64)
     def receipt(self, task='base'):
         controls = {k: 'a'*64 for k in ('policy_hash', 'prefix_hash', 'candidate_hash', 'environment_hash', 'budget_hash')}
         cells = {k: {'executed': True, 'success': k.endswith('rebind'), 'controls': deepcopy(controls),

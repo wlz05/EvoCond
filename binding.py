@@ -10,8 +10,8 @@ from pathlib import Path
 import random
 import re
 from control.binding import FORMAT
-from control.contracts import relative, strict_json
-from control.evidence import OPERAND_PROBE_MODES, SOURCE_ARMS, SOURCE_TRACE_FORMAT, SOURCE_UNSCORED
+from control.contracts import publish, relative, strict_json
+from control.evidence import OPERAND_PROBE_MODES, SOURCE_ARMS, SOURCE_PROBE_FORMAT, SOURCE_TRACE_FORMAT, SOURCE_UNSCORED
 from control.evidence import _fields, _pointer, canonical_hash, operand_probe, source_cases, validate_record
 from control.outcomes import FORMAT as OUTCOME_FORMAT
 from bootstrap import artifact_rows
@@ -21,6 +21,7 @@ from report import paired_summary
 from splits import file_digest
 CELLS = ('semantic.reject', 'semantic.rebind', 'structural.reject', 'structural.rebind')
 SOURCE_CANDIDATES = 'evocond_source_candidates_v1'
+SOURCE_GOLD = 'evocond_source_gold_v1'
 SOURCE_FIELD_LIMIT = 24
 SOURCE_PAIR_LIMIT = 8
 def rows(path):
@@ -191,7 +192,8 @@ def source_pairs(task, trace):
             shared = sorted((p, q, h) for p, h in a['arguments'] for q, k in b['arguments'] if h == k)
             if not shared:
                 continue
-            left_input, right_input, shared_hash = shared[0]
+            ordered = (left['tool_version'], left['occurrence']) < (right['tool_version'], right['occurrence'])
+            shared_inputs = [dict(paths=[p, q] if ordered else [q, p], sha256=h) for p, q, h in shared]
             for field, observed in sorted(consumer['arguments'].items()):
                 if type(observed) not in (str, int, float) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,127}', field):
                     continue
@@ -203,13 +205,13 @@ def source_pairs(task, trace):
                     if len(found[kind]) >= SOURCE_PAIR_LIMIT:
                         continue
                     sources = [
-                        dict(name=a['name'], selector=dict(left, path=p), value=value, shared_input=left_input),
-                        dict(name=b['name'], selector=dict(right, path=q), value=other, shared_input=right_input),
+                        dict(name=a['name'], selector=dict(left, path=p), value=value),
+                        dict(name=b['name'], selector=dict(right, path=q), value=other),
                     ]
                     # The packet gives neither producer the role of the observed operand.
                     sources.sort(key=lambda row: (row['selector']['tool_version'], row['selector']['occurrence']))
                     item = dict(task_id=task, kind=kind, consumer=dict(producers[last][0], argument=field),
-                        consumer_name=consumer['name'], sources=sources, shared_input_sha256=shared_hash,
+                        consumer_name=consumer['name'], sources=sources, shared_inputs=shared_inputs,
                         decision_prefix_sha256=prefix)
                     found[kind].append(dict(item, candidate_sha256=canonical_hash(item)))
     return found
@@ -236,6 +238,62 @@ def mine_sources(folder):
             coverage['revised_questions' if trace['status'] == 'revised' else 'no_pair_questions'] += 1
     return dict(format=SOURCE_CANDIDATES, controls=protocol, trace_sha256=attempt['complete']['outcomes_sha256'],
         scheduled=len(episodes), coverage=dict(coverage), questions=questions, candidates=candidates)
+def seal_source_cases(packet, gold, truth, *, gold_hash, truth_hash):
+    'Cross-check reviewer choices against an independently supplied task reference.'
+    candidates = {row['candidate_sha256']: row for row in packet['candidates']}
+    if not isinstance(truth, dict) or not gold['reviews']:
+        raise ValueError('Provide independent question references and accepted case reviews')
+    cases, selected = {}, {}
+    for identity, review in gold['reviews'].items():
+        option = candidates.get(identity)
+        if option is None or option['kind'] != 'distinct':
+            raise ValueError('Select a mined, distinct-value pair from this attempt')
+        if (not isinstance(review, dict) or set(review) != {'correct_index', 'correct', 'decoy', 'shared_input', 'oracle'}
+                or type(review['correct_index']) is not int or review['correct_index'] not in (0, 1)
+                or not isinstance(review['shared_input'], dict) or set(review['shared_input']) != {'paths', 'truth'}
+                or not isinstance(review['oracle'], dict) or set(review['oracle']) != {'path', 'truth'}):
+            raise ValueError('Review must assign both sources, verify their shared input and specify the result check')
+        task = option['task_id']
+        reference = truth.get(task)
+        if not isinstance(reference, dict) or task in cases:
+            raise ValueError('Require one independently referenced pair per base question')
+        correct = option['sources'][review['correct_index']]
+        decoy = option['sources'][1-review['correct_index']]
+        verified = {key: canonical_hash(_pointer(reference, review[key])) for key in SOURCE_ARMS}
+        common = review['shared_input']
+        verified['shared_input'] = canonical_hash(_pointer(reference, common['truth']))
+        if (any(verified[key] != canonical_hash(row['value']) for key, row in zip(SOURCE_ARMS, (correct, decoy)))
+                or dict(paths=common['paths'], sha256=verified['shared_input']) not in option['shared_inputs']):
+            raise ValueError('Reviewed source values or shared input disagree with the independent reference')
+        oracle = dict(path=review['oracle']['path'], equals=_pointer(reference, review['oracle']['truth']))
+        index = review['correct_index']
+        cases[task] = dict(consumer=option['consumer'], correct=correct['selector'], decoy=decoy['selector'],
+            shared_input=dict(correct=common['paths'][index], decoy=common['paths'][1-index]),
+            oracle=oracle, verified_values=verified)
+        selected[task] = identity
+    preparation = {key: packet['controls'][key] for key in ('split', 'checkpoint_sha256', 'dataset_sha256')}
+    preparation.update(trace_sha256=packet['trace_sha256'], gold_sha256=gold_hash,
+        truth_sha256=truth_hash, selected=selected)
+    return source_cases(dict(format=SOURCE_PROBE_FORMAT, cases=cases, preparation=preparation))
+def prepare_sources(folder, gold_path):
+    gold_hash = file_digest(gold_path)
+    gold = read_object(gold_path)
+    if (not isinstance(gold, dict) or set(gold) != {'format', 'authority', 'truth', 'reviews'}
+            or gold['format'] != SOURCE_GOLD or not isinstance(gold['authority'], str)
+            or not gold['authority'].strip() or not isinstance(gold['reviews'], dict)
+            or not isinstance(gold['truth'], dict) or set(gold['truth']) != {'path', 'sha256'}):
+        raise ValueError('Gold reviews need an identified authority and separate hashed reference file')
+    truth_path = relative(gold_path.parent.resolve(), gold['truth']['path'])
+    truth_hash = file_digest(truth_path)
+    packet = mine_sources(folder)
+    if (truth_path == gold_path.resolve() or truth_hash != gold['truth']['sha256']
+            or truth_hash == packet['trace_sha256']):
+        raise ValueError('Independent reference is missing or points to the observed rollout')
+    truth = read_object(truth_path)
+    manifest = seal_source_cases(packet, gold, truth, gold_hash=gold_hash, truth_hash=truth_hash)
+    if file_digest(gold_path) != gold_hash or file_digest(truth_path) != truth_hash:
+        raise ValueError('Gold review or reference changed while preparing the manifest')
+    return manifest
 def operand_scores(folder, attempts):
     protocol = read_object(folder/'judge_protocol.json')
     report = read_object(folder/'judge_report.json')
@@ -341,14 +399,17 @@ def source_comparison(folder):
     return dict(format='evocond_source_comparison_v1', controls=protocol, scheduled=len(cases), groups=dict(grouped))
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('kind', choices=('events', 'paired', 'operands', 'sources', 'mine'))
+    parser.add_argument('kind', choices=('events', 'paired', 'operands', 'sources', 'mine', 'seal'))
     parser.add_argument('--input', type=Path, required=True)
     parser.add_argument('--confirmed', type=Path)
     parser.add_argument('--deployed', type=Path)
     parser.add_argument('--judge', type=Path)
+    parser.add_argument('--gold', type=Path)
     parser.add_argument('--output', type=Path)
     parser.add_argument('--run', action='store_true')
     args = parser.parse_args(argv)
+    if (args.gold is not None) != (args.kind == 'seal'):
+        parser.error('Pass --gold only when sealing a reviewed source manifest')
     if args.kind == 'operands':
         if args.confirmed is None or args.deployed is None:
             parser.error('Pass all three completed attempts with --input, --confirmed and --deployed')
@@ -360,13 +421,18 @@ def main(argv=None):
             report = source_comparison(args.input)
         elif args.kind == 'mine':
             report = mine_sources(args.input)
+        elif args.kind == 'seal':
+            report = prepare_sources(args.input, args.gold)
         else:
             report = (events if args.kind == 'events' else paired)(rows(args.input))
     if args.run:
         if args.output is None:
             parser.error('--run requires a new output file')
-        with args.output.open('x', encoding='utf-8') as stream:
-            json.dump(report, stream, ensure_ascii=False, indent=2, allow_nan=False)
+        publish(args.output, json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+    if args.kind == 'mine':
+        report = dict(scheduled=report['scheduled'], coverage=report['coverage'], candidates=len(report['candidates']))
+    elif args.kind == 'seal':
+        report = dict(cases=len(report['cases']), split=report['preparation']['split'])
     print(json.dumps(report, ensure_ascii=False, indent=2))
 if __name__ == '__main__':
     main()

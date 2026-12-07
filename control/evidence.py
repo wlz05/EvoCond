@@ -296,7 +296,7 @@ SOURCE_PROBE_FORMAT = 'evocond_source_probe_v1'
 SOURCE_TRACE_FORMAT = 'evocond_source_trace_v1'
 SOURCE_ARMS = ('correct', 'decoy')
 SOURCE_UNSCORED = ('consumer_not_reached', 'natural_call_failed', 'decision_not_observed', 'source_not_observed',
-    'shared_input_mismatch',
+    'shared_input_mismatch', 'reviewed_values_changed',
     'type_mismatch', 'equal_values', 'natural_argument_unmatched', 'schema_rejected',
     'replay_failed', 'natural_replay_changed', 'correct_oracle_failed')
 def operand_probe(value):
@@ -327,12 +327,22 @@ def source_cases(value):
         return (isinstance(item, dict) and set(item) == {'tool_version', 'occurrence', field}
                 and isinstance(item['tool_version'], str) and VERSION.fullmatch(item['tool_version']) is not None
                 and type(item['occurrence']) is int and 1 <= item['occurrence'] <= 1000)
-    if (not isinstance(value, dict) or set(value) != {'format', 'cases'} or value['format'] != SOURCE_PROBE_FORMAT
-            or not isinstance(value['cases'], dict) or not value['cases']):
+    if (not isinstance(value, dict) or set(value)-{'format', 'cases', 'preparation'}
+            or value.get('format') != SOURCE_PROBE_FORMAT
+            or not isinstance(value.get('cases'), dict) or not value['cases']):
         raise ValueError('Source probe requires a nonempty annotated case manifest')
+    if 'preparation' in value:
+        context = value['preparation']
+        hashes = {'checkpoint_sha256', 'dataset_sha256', 'trace_sha256', 'gold_sha256', 'truth_sha256'}
+        if (not isinstance(context, dict) or set(context) != hashes|{'split', 'selected'}
+                or context['split'] not in ('validation', 'test') or not isinstance(context['selected'], dict)
+                or context['selected'].keys() != value['cases'].keys()
+                or any(not isinstance(item, str) or VERSION.fullmatch(item) is None
+                    for item in [*(context[key] for key in hashes), *context['selected'].values()])):
+            raise ValueError('Invalid source preparation or holdout provenance')
     for task, case in value['cases'].items():
         if (not isinstance(task, str) or VERSION.fullmatch(task) is None or not isinstance(case, dict)
-                or set(case) != {'consumer', 'correct', 'decoy', 'shared_input', 'oracle'}):
+                or set(case)-{'verified_values'} != {'consumer', 'correct', 'decoy', 'shared_input', 'oracle'}):
             raise ValueError('Invalid source probe question or case fields')
         target = case['consumer']
         if (not selector(target, 'argument') or not isinstance(target['argument'], str)
@@ -346,6 +356,12 @@ def source_cases(value):
         if shared is not None and (not isinstance(shared, dict) or set(shared) != set(SOURCE_ARMS)
                 or not all(pointer(path) for path in shared.values())):
             raise ValueError('Shared input needs one input pointer per source')
+        if 'verified_values' in case or 'preparation' in value:
+            verified = case.get('verified_values')
+            if (shared is None or not isinstance(verified, dict) or set(verified) != {'correct', 'decoy', 'shared_input'}
+                    or any(not isinstance(item, str) or VERSION.fullmatch(item) is None for item in verified.values())
+                    or verified['correct'] == verified['decoy']):
+                raise ValueError('Prepared cases require distinct verified source hashes and a shared input hash')
         oracle = case['oracle']
         if not isinstance(oracle, dict) or set(oracle) != {'path', 'equals'} or not pointer(oracle['path']):
             raise ValueError('A source case needs an independently specified consumer-result oracle')
@@ -395,6 +411,9 @@ def source_anchor(case, call, ledger, registry, hints, *, frontier):
             return dict(common, status='shared_input_mismatch', shared_input='mismatch')
         common['shared_input'] = 'matched'
         common['shared_input_sha256'] = inputs[0]
+    verified = case.get('verified_values')
+    if verified is not None and verified != dict(value_hashes, shared_input=common.get('shared_input_sha256')):
+        return dict(common, status='reviewed_values_changed')
     hint = next((item for item in hints if item['tool'] == call['name'] and item['argument'] == field), None)
     common['hint'] = (next((arm for arm in SOURCE_ARMS if refs[arm] == hint['value'][REFERENCE]), 'other')
         if hint is not None else 'absent')

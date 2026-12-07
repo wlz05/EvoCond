@@ -22,6 +22,8 @@ Ordinary binding resolves a source the caller has already specified. EvoCond lea
 
 SEARL registers tools with subtask dependencies and traverses its graph to recommend tools for a new plan. EvoCond stores a producer version and output path together with a consumer version and argument slot. The actor can use that relation after unrelated calls have intervened, once the current episode has a compatible result. [SEARL, §3.4 and Appendix F](https://aclanthology.org/2026.acl-long.1125.pdf)
 
+**A valid tool chain can still leave the decisive argument unresolved.** A single customer identifier can lead both an order lookup and a profile lookup to return an `id`. As the customer changes, both IDs can change, even across successful runs. ToolGraph probes whether a predecessor helps its chain, and ToolSpace checks whether entire workflows replay. A source substitution probe asks a narrower question at execution time. Given both results from the same prefix, does the consumer still satisfy the task criterion if it reads the other ID? EvoCond preserves evidence about which field was actually transferred, then tests the value of that choice separately from tool order and hint exposure. [ToolGraph](https://arxiv.org/html/2611.20569) · [ToolSpace](https://arxiv.org/html/2611.05036)
+
 | Condition | What the actor receives |
 |---|---|
 | `searl` | The pinned SEARL tool graph and native actor cadence |
@@ -55,6 +57,47 @@ python -B binding.py operands --input "$withheld_attempt" --confirmed "$confirme
 The paths above refer to the completed attempt directories and the offline judge output. The primary contrasts cover every scheduled question. The first-eligible comparison also reports matched prefixes, cases without an opportunity, and mismatches. A reference match measures successful use of the suggested source. Scored answer pairs measure the benefit of offering it. The first-eligible subset describes where the guidance could be tested at the same decision, while the full-split comparison measures its deployment effect. [experiment.py](experiment.py) · [binding.py](binding.py)
 
 ### Same-type source substitution
+
+#### Prepare reviewed cases from a frozen checkpoint
+
+Reuse a completed attempt with a structured source trace. If a checkpoint and older answers are available, collect a fresh call ledger from those same saved weights. An answer export alone has no resolved argument, source-call, or decision-frontier record.
+
+```bash
+python -B experiment.py evaluate --root "$run_root" --arm teacher --resume "$checkpoint" \
+  --split validation --operand-probe withheld --collect-source-traces --run
+python -B binding.py mine --input "$trace_attempt" --output "$candidates" --run
+```
+
+Mining pairs two earlier successful calls that received an identical text or numeric input. It proposes same-type outputs for an observed consumer slot and retains both distinct-value pairs and equal-value controls. The packet shows source names, paths, and candidate values without assigning a correct source or including the consumer result, the model's hint, or the final answer. The miner caps each question at eight pairs of each kind and inspects up to 24 text or numeric input or output fields per call.
+
+Review each retained distinct-value pair against an authoritative fixture or a separately prepared task reference. The reference JSON is keyed by the normalized question hash. For example, the question's object can contain `expected_order`, `other_order`, `account`, and `expected_shipping_order`. Prepare a separate gold review file that points to this reference by relative path and SHA-256. Each accepted review is keyed by the candidate hash from the packet.
+
+```json
+{
+  "format": "evocond_source_gold_v1",
+  "authority": "held-out fixture and independent task review",
+  "truth": {"path": "fixture.json", "sha256": "<fixture SHA-256>"},
+  "reviews": {
+    "<candidate SHA-256>": {
+      "correct_index": 0,
+      "correct": "/expected_order",
+      "decoy": "/other_order",
+      "shared_input": {"paths": ["/customer", "/owner"], "truth": "/account"},
+      "oracle": {"path": "/order_id", "truth": "/expected_shipping_order"}
+    }
+  }
+}
+```
+
+The `correct`, `decoy`, and `truth` pointers address the question's reference object. The oracle `path` addresses the consumer result. `correct_index` selects one of the packet's two sources by zero-based position. Shared-input `paths` follow the packet's source order, so the reviewer can select the actual shared task input when both tools also share defaults. Keep exact JSON types in the reference. Sealing re-mines the original attempt, checks both values and the shared input against the independent reference, and freezes at most one reviewed pair per question. On replay, changed source or shared-input values receive a separate status and stay in the coverage denominator.
+
+```bash
+python -B binding.py seal --input "$trace_attempt" --gold "$gold_review" --output "$cases" --run
+```
+
+The sealed case file is locked to the originating checkpoint and split. Keep distinct-value case results conditional on the annotated reachable subset. Equal-value controls quantify the ambiguity in the original traces and stay outside the substitution manifest. Freeze the model and selection rule before preparing final-test cases, and retain the main benchmark scores on the full split.
+
+#### Run the source substitution
 
 Annotate a question from the frozen split with the correct source, a same-type distractor, and an independent check on the consumer result. Use the normalized question SHA-256 and immutable version IDs. Occurrences are one-based within each tool version in the execution ledger, including registered creation calls. The consumer itself must be an ordinary call to an admitted isolated tool. The optional shared-input pointers identify the input field whose value the two producer calls must share.
 

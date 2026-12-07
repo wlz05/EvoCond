@@ -664,6 +664,11 @@ def main():
     if args.source_probe:
         source_manifest = source_cases(read(relative(workspace, args.source_probe)))
         dataset = Path(frozen['config']['datasets'][args.split])
+        prepared_from = source_manifest.get('preparation')
+        if prepared_from is not None and (
+                prepared_from['checkpoint_sha256'] != file_digest(Path(resume)/'checkpoint.json')
+                or prepared_from['dataset_sha256'] != file_digest(dataset) or prepared_from['split'] != args.split):
+            raise ValueError('Prepared cases belong to a different checkpoint or frozen split')
         scheduled = {question_hash(validate_official_row(row)) for row in rows(dataset)}
         if not source_manifest['cases'].keys() <= scheduled:
             raise ValueError('Source probe contains questions outside the frozen evaluation split')
