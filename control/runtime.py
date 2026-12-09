@@ -483,9 +483,10 @@ class Runtime:
                     context['operand_opportunities'].setdefault(tier, receipt)
                 if 'lookup_offer' in selection and 'source_lookup' not in context:
                     context['source_lookup'] = dict(deepcopy(selection['lookup_offer']), receipts=[], called_first=False,
-                        followup=False, used=False)
+                        followup=False, addition=False, used=False)
                 if selection.get('lookup_followup'):
                     context['source_lookup']['followup'] = True
+                    context['source_lookup']['addition'] = selection['lookup_addition']
         context.update(assistant_turn=context.get('assistant_turn', 0)+1,
             history=context['history']+[dict(role='assistant', content=response)], last_subtask=subtask)
     def select(self, identity, *, top_k=3):
@@ -822,16 +823,25 @@ class Runtime:
             decision = None if lookup is None else {key: lookup[key] for key in ('turn', 'prefix_sha256', 'candidates_sha256')}
             if decision is not None:
                 decision['plan_sha256'] = dynamic.digest(lookup['plan'])
-            outcome['source_lookup'] = dict(eligible=decision, offered=decision is not None and lookup_mode == 'guided',
+            outcome['source_lookup'] = dict(eligible=decision, offered=decision is not None and lookup_mode != 'control',
                 calls=len(lookup['receipts']) if lookup is not None else 0,
                 tool_calls=context.get('source_lookup_tool_calls', 0),
                 budget_blocks=context.get('source_lookup_budget_blocks', 0),
                 called_first=lookup['called_first'] if lookup is not None else False,
                 followup=lookup['followup'] if lookup is not None else False,
+                followup_added=lookup_mode == 'guided' and lookup is not None and lookup['addition'],
                 used=lookup['used'] if lookup is not None else False)
             if case is not None:
-                outcome['source_lookup']['result'] = ('revised' if context.get('source_revised')
-                    else lookup_result(case, context['calls'], context.get('source_lookup_consumers', ())))
+                result, oracle = ('revised', 'unscored') if context.get('source_revised') else lookup_result(
+                    case, context['calls'], context.get('source_lookup_consumers', ()))
+                target = case['consumer']
+                aligned = False
+                if lookup is not None:
+                    plan = lookup['plan']
+                    earlier = sum(call['tool_version'] == plan['consumer'] for call in context['calls'][:lookup['frontier']])
+                    aligned = (plan['consumer'] == target['tool_version'] and plan['argument'] == target['argument']
+                        and earlier+1 == target['occurrence'])
+                outcome['source_lookup'].update(result=result, oracle=oracle, target_aligned=aligned)
         elif case is not None:
             from control.evidence import replay_source
             outcome['source_substitution'] = replay_source(context.get('source_anchor'), case['oracle'],

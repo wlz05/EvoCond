@@ -362,8 +362,9 @@ def publish_operands(memory, explicit, witnesses, limit):
     return result, report
 OPERAND_PROBE_FORMAT = 'evocond_operand_probe_v1'
 OPERAND_PROBE_MODES = ('withheld', 'confirmed', 'deployed')
-SOURCE_LOOKUP_MODES = ('control', 'guided')
+SOURCE_LOOKUP_MODES = ('control', 'reminder', 'route', 'guided')
 SOURCE_LOOKUP_RESULTS = ('correct', 'wrong', 'other', 'not_reached', 'decision_changed', 'revised')
+SOURCE_LOOKUP_ORACLES = ('passed', 'failed', 'execution_failed', 'unavailable', 'unscored')
 SOURCE_PROBE_FORMAT = 'evocond_source_probe_v1'
 SOURCE_TRACE_FORMAT = 'evocond_source_trace_v1'
 SOURCE_ARMS = ('correct', 'decoy')
@@ -730,26 +731,36 @@ def lookup_reference(plan, receipts, tools, schemas):
     if type(value).__name__ != plan['value_type'] or not _literal(value) or not _fits(value, slot):
         return None
     digest = canonical_hash(value)
-    separates = digest not in plan['values'] if len(plan['values']) == 1 else digest in plan['values']
-    if not separates or any(digest == item for _, item in _fields(call['arguments'], arrays=True)):
+    qualifies = digest not in plan['values'] if len(plan['values']) == 1 else digest in plan['values']
+    if not qualifies or any(digest == item for _, item in _fields(call['arguments'], arrays=True)):
         return None
     return dict(tool=plan['consumer_name'], argument=plan['argument'],
         value={REFERENCE: dict(call_id=call['call_id'], path=plan['path'])})
 def lookup_result(case, calls, consumers):
-    'Score the reviewed consumer slot without using the new execution as gold.'
+    'Score the reviewed slot and evaluate the independent consumer predicate.'
     target = case['consumer']
     matching = [call for call in calls if call['tool_version'] == target['tool_version']]
     if len(matching) < target['occurrence']:
-        return 'not_reached'
+        return 'not_reached', 'unscored'
     call = matching[target['occurrence']-1]
     if call['call_id'] not in consumers:
-        return 'not_reached'
+        return 'not_reached', 'unscored'
     field = target['argument']
     untouched = {key: value for key, value in call['arguments'].items() if key != field}
     if field not in call['arguments'] or canonical_hash(untouched) != case['decision']['other_arguments_sha256']:
-        return 'decision_changed'
+        return 'decision_changed', 'unscored'
     value = canonical_hash(call['arguments'][field])
-    return 'correct' if value == case['verified_values']['correct'] else 'wrong' if value == case['verified_values']['decoy'] else 'other'
+    slot = 'correct' if value == case['verified_values']['correct'] else 'wrong' if value == case['verified_values']['decoy'] else 'other'
+    if not call['success']:
+        return slot, 'execution_failed'
+    if not call['result_available']:
+        return slot, 'unavailable'
+    oracle = case['oracle']
+    try:
+        matched = canonical_hash(_pointer(call['result'], oracle['path'])) == canonical_hash(oracle['equals'])
+    except ModelToolInputError:
+        matched = False
+    return slot, 'passed' if matched else 'failed'
 def reference_parameters(parameters):
     'Expose the shared reference syntax without weakening resolved validation.'
     reference = {"type": "object", "properties": {REFERENCE: {"type": "object", "properties": {

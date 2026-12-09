@@ -242,7 +242,8 @@ class Engine:
                 hint = evidence.lookup_reference(lookup['plan'], lookup['receipts'], tools, output['schemas'])
                 if hint is not None:
                     output['lookup_followup'] = True
-                    if mode == 'guided':
+                    output['lookup_addition'] = hint not in output['operand_hints']
+                    if mode == 'guided' and output['lookup_addition']:
                         output['operand_hints'] = [row for row in output['operand_hints'] if row['tool'] != hint['tool']]+[hint]
             return
         if turn+1 >= self.options['horizon_steps']-1 or spent+2 > budget:
@@ -253,11 +254,14 @@ class Engine:
         output['lookup_offer'] = dict(plan=plan, turn=turn, frontier=len(context['calls']),
             prefix_sha256=dynamic.digest([context['history'], context['calls'], context['plan']]),
             candidates_sha256=dynamic.digest(output['schemas']))
-        if mode == 'guided':
-            decision = {key: plan[key] for key in ('tool', 'arguments', 'consumer_name', 'argument', 'path')}
+        if mode != 'control':
+            slot = json.dumps(dict(tool=plan['consumer_name'], argument=plan['argument']), separators=(',', ':'))
+            output['note'] += (' Two live sources are ambiguous for '+slot+'. If the indicated consumer is needed, '
+                'consider a read-only evidence call on its own before filling the slot.')
+        if mode in ('route', 'guided'):
+            decision = {key: plan[key] for key in ('tool', 'arguments', 'path')}
             text = json.dumps(decision, separators=(',', ':')).replace('<', '\\u003c').replace('>', '\\u003e')
-            output['note'] += (' Two live sources are ambiguous. If the indicated consumer is needed, first call '
-                'this already available evidence tool on its own. Check the returned field before consuming it. '+text)
+            output['note'] += ' For that lookup, first call this available tool and inspect its returned field. '+text
     def select(self, context, schemas):
         turn = context['assistant_turn']
         if turn in context['selection_cache']:

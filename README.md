@@ -148,20 +148,21 @@ ToolGraph's paper describes catalog probes and a graph-derived action prior. The
 
 ### Evidence lookup before consumption
 
-When two live sources leave a required operand ambiguous, EvoCond can suggest a third evidence tool before the consumer. The tool must already be visible, have an execution-confirmed link into that slot, declare an isolated read-only computation, and accept required typed arguments grounded in the two producers' shared inputs. An episode offers at most one lookup. Both a lookup and the intended consumer must fit the remaining tool and turn budget. If the actor looks up the evidence first, the next turn can refer to the new result when it separates a tie or corroborates one of two distinct values. The actor chooses whether to call the tool or use the evidence.
+When two live sources leave a required operand ambiguous, EvoCond can suggest a third evidence tool before the consumer. The tool must already be visible, have an execution-confirmed link into that slot, declare an isolated read-only computation, and accept required typed arguments grounded in the two producers' shared inputs. An episode offers at most one lookup. Both a lookup and the intended consumer must fit the remaining tool and turn budget. With tied values, a distinct lookup result supplies an alternative source. With distinct values, the lookup can corroborate one of them. The actor chooses whether to call the tool or use the evidence.
 
-Reuse the same Dataflow checkpoint and independently sealed cases from the source substitution workflow. The cases provide offline slot labels. Lookup selection uses the frozen bank and the live prefix. Both arms retain deployed operand hints and use the same semantic retrieval rule. They share the frozen token and turn limits and a hard cap on executed tools equal to the configured `max_turns`. The shadow lookup in `control` records eligibility while `guided` displays the lookup and its follow-up reference. The lookup consumes an ordinary actor action within that budget. The first-opportunity comparison checks that the ordered tool list agrees before the lookup.
+Reuse the same Dataflow checkpoint and independently sealed cases from the source substitution workflow. Each arm retains the deployed operand hints, semantic retrieval rule, token and turn limits, and hard tool cap set by `max_turns`. At the first eligible prefix, `control` records the opportunity silently, `reminder` identifies the ambiguous slot and suggests gathering evidence, `route` adds the exact lookup call, and `guided` can add a checked reference after the lookup. The lookup consumes an ordinary actor action. The paired report verifies the first prefix, tool order, and shadow plan across the supplied arms.
 
 ```bash
-for arm in control guided; do
+for arm in control reminder route guided; do
   python -B experiment.py evaluate --root "$run_root" --arm teacher --resume "$checkpoint" \
     --split validation --operand-probe deployed --source-probe "$cases" --source-lookup "$arm" --run || break
 done
 python -B binding.py lookup --input "$control_attempt" --guided "$guided_attempt" \
+  --reminder "$reminder_attempt" --route "$route_attempt" \
   --judge "$judge_output" --output "$lookup_report" --run
 ```
 
-Score the two completed answer exports with the existing judge manifest under labels `control` and `guided`, then pass that judge output to `binding.py lookup`. The report pairs full-split pass@1 and gives a separate readout for matched first lookup opportunities. Reviewed slots track correct and wrong values, other values, changed surrounding arguments, and consumers that were never reached. Several mechanisms can lower wrong selections, so inspect the per-question transitions alongside correct selections, task success, and executed calls. The report also counts shown, executed, and adopted lookup suggestions. Use the same frozen settings for the locked final test. [experiment.py](experiment.py) · [binding.py](binding.py)
+Score all completed answer exports with the existing judge manifest under the corresponding arm labels. Compare `route` with `reminder` for the value of the structure-selected call and `guided` with `route` for the additional checked reference. The report counts how often the checked reference actually changes the displayed hints. It pairs full-split pass@1, matched opportunities, and opportunities targeting the reviewed consumer and slot. For reviewed executions with unchanged surrounding arguments, it checks the actual consumer result against the sealed predicate, including outcomes reached with an unlabelled value. It reports calls, measured tokens and elapsed time, unavailable results, errors, and unreached consumers separately. Use the same frozen settings for the locked final test. [experiment.py](experiment.py) · [binding.py](binding.py)
 
 ## Architecture
 

@@ -6,6 +6,7 @@ import argparse
 from collections import Counter, defaultdict
 from itertools import combinations, islice, product
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -17,7 +18,7 @@ from time import monotonic
 from control.binding import FORMAT
 from control.contracts import publish, relative, strict_json
 from control.evidence import OPERAND_PROBE_MODES, SOURCE_ARMS, SOURCE_PROBE_FORMAT, SOURCE_TRACE_FORMAT, SOURCE_UNSCORED
-from control.evidence import SOURCE_LOOKUP_MODES, SOURCE_LOOKUP_RESULTS
+from control.evidence import SOURCE_LOOKUP_ORACLES, SOURCE_LOOKUP_RESULTS
 from control.evidence import _fields, _pointer, canonical_hash, operand_probe, source_cases, validate_record
 from control.stage import BINDING_MODES
 from control.outcomes import FORMAT as OUTCOME_FORMAT
@@ -376,10 +377,13 @@ def operand_comparison(folders, judge=None):
                     for label, mode in (('baseline', left), ('candidate', right))})
         result['contrasts'][right+'_vs_'+left] = row
     return result
-def lookup_receipt(value, *, guided, reviewed, budget):
+def lookup_receipt(value, *, arm, reviewed, budget):
     flags = ('offered', 'called_first', 'followup', 'used')
-    fields = {'eligible', 'calls', 'tool_calls', 'budget_blocks', *flags} | ({'result'} if reviewed else set())
-    if (not isinstance(value, dict) or set(value) != fields or type(value['calls']) is not int
+    fields = {'eligible', 'calls', 'tool_calls', 'budget_blocks', *flags}
+    if reviewed:
+        fields.add('result')
+    extended = fields | {'followup_added'} | ({'oracle', 'target_aligned'} if reviewed else set())
+    if (not isinstance(value, dict) or set(value) not in (fields, extended) or type(value['calls']) is not int
             or type(value['tool_calls']) is not int or not 0 <= value['calls'] <= value['tool_calls'] <= budget
             or type(value['budget_blocks']) is not int or value['budget_blocks'] < 0
             or any(type(value[key]) is not bool for key in flags)
@@ -391,14 +395,25 @@ def lookup_receipt(value, *, guided, reviewed, budget):
             or type(point['turn']) is not int or point['turn'] < 0
             or any(not isinstance(point[key], str) or re.fullmatch('[a-f0-9]{64}', point[key]) is None for key in hashes)):
         raise ValueError('Malformed first source lookup opportunity')
-    if (value['offered'] != (guided and point is not None) or point is None and value['calls']
+    if (value['offered'] != (arm != 'control' and point is not None) or point is None and value['calls']
             or value['called_first'] and not value['calls']
             or value['followup'] and (value['calls'] != 1 or not value['called_first'])
             or value['used'] and not value['followup']):
         raise ValueError('Source lookup receipt is inconsistent with its exposure or calls')
+    if 'followup_added' in value and (type(value['followup_added']) is not bool
+            or value['followup_added'] and (arm != 'guided' or not value['followup'])):
+        raise ValueError('An added reference requires the guided arm and a qualifying result')
+    if 'oracle' in value and (value['oracle'] not in SOURCE_LOOKUP_ORACLES or type(value['target_aligned']) is not bool
+            or (value['oracle'] == 'unscored') != (value['result'] not in ('correct', 'wrong', 'other'))
+            or value['target_aligned'] and point is None):
+        raise ValueError('Source lookup predicate does not match the reviewed decision')
     return value
-def lookup_comparison(control, guided, judge=None):
-    folders = dict(control=control, guided=guided)
+def lookup_comparison(control, guided, judge=None, *, reminder=None, route=None):
+    folders = {'control': control, 'guided': guided}
+    if reminder is not None:
+        folders['reminder'] = reminder
+    if route is not None:
+        folders['route'] = route
     attempts = {arm: operand_attempt(folder, 'deployed') for arm, folder in folders.items()}
     shared, subjects = operand_controls(attempts, 'source_lookup')
     records, usage, results = {}, {}, {}
@@ -407,38 +422,65 @@ def lookup_comparison(control, guided, judge=None):
         manifest = source_cases(read_object(folders[arm]/'sources.json'))
         if (attempt['protocol'].get('source_lookup') != arm or canonical_hash(manifest) != shared.get('source_cases_sha256')
                 or 'preparation' not in manifest or not manifest['cases'].keys() <= attempt['episodes'].keys()):
-            raise ValueError('Compare the same independently sealed cases in the two source lookup arms')
+            raise ValueError('Compare the same independently sealed cases in every source lookup arm')
         reviewed = set(manifest['cases'])
-        records[arm] = {task: lookup_receipt(row.get('source_lookup'), guided=arm == 'guided', reviewed=task in reviewed,
+        records[arm] = {task: lookup_receipt(row.get('source_lookup'), arm=arm, reviewed=task in reviewed,
             budget=shared['source_lookup_budget'])
             for task, row in attempt['episodes'].items()}
         results[arm] = Counter(records[arm][task]['result'] for task in reviewed)
         usage[arm] = {key: sum(row[key] for row in records[arm].values())
             for key in ('offered', 'calls', 'called_first', 'followup', 'used', 'budget_blocks')}
         usage[arm]['executed_tools'] = sum(row['tool_calls'] for row in records[arm].values())
+        if all('followup_added' in row for row in records[arm].values()):
+            usage[arm]['followup_added'] = sum(row['followup_added'] for row in records[arm].values())
+        # Preserve metering coverage when a runner omits actor token receipts.
+        for key in ('actor_input_tokens', 'actor_output_tokens', 'elapsed_seconds'):
+            values = [row['metrics'][key] for row in attempt['episodes'].values() if row.get('metrics', {}).get(key) is not None]
+            if any(type(value) not in (float, int) or not math.isfinite(value) or value < 0 for value in values):
+                raise ValueError('Source lookup metering requires finite nonnegative observations')
+            usage[arm][key] = dict(measured=len(values), mean=sum(values)/len(values) if values else None)
     eligibility = Counter()
     matched = []
     for task in subjects:
-        first, second = (records[arm][task]['eligible'] for arm in SOURCE_LOOKUP_MODES)
-        if first is not None and first == second:
+        points = [arm[task]['eligible'] for arm in records.values()]
+        if points[0] is not None and all(point == points[0] for point in points):
             matched.append(task)
             eligibility['matched'] += 1
-        elif first is None and second is None:
+        elif all(point is None for point in points):
             eligibility['neither'] += 1
         else:
             eligibility['mismatch'] += 1
     transitions = Counter(records['control'][task]['result']+'_to_'+records['guided'][task]['result'] for task in reviewed)
-    result = dict(format='evocond_source_lookup_comparison_v1', controls=shared, questions=len(subjects),
+    result = dict(format='evocond_source_lookup_comparison_v2', controls=shared, questions=len(subjects),
         reviewed=len(reviewed), eligibility=dict(eligibility), usage=usage, verified_slots=results, transitions=transitions)
-    reviewed_matched = [task for task in matched if task in reviewed]
-    subsets = {'all_reviewed': sorted(reviewed), 'matched_opportunity': reviewed_matched}
+    result['component_transitions'] = {right+'_vs_'+left: Counter(
+        records[left][task]['result']+'_to_'+records[right][task]['result'] for task in reviewed)
+        for left, right in (('control', 'reminder'), ('reminder', 'route'), ('route', 'guided'))
+        if left in records and right in records}
+    subsets = {'all_reviewed': sorted(reviewed), 'matched_opportunity': [task for task in matched if task in reviewed]}
+    predicate_flags = {'oracle' in arm[task] for arm in records.values() for task in reviewed}
+    if len(predicate_flags) > 1:
+        raise ValueError('Use a consistent source lookup receipt version in all attempts')
+    if predicate_flags == {True}:
+        aligned = [task for task in subsets['matched_opportunity']
+            if all(arm[task]['target_aligned'] for arm in records.values())]
+        subsets['matched_reviewed_consumer'] = aligned
+        result['matched_reviewed_consumers'] = len(aligned)
+        result['consumer_predicates'] = {group: {arm: Counter(table[task]['oracle'] for task in tasks)
+            for arm, table in records.items()} for group, tasks in subsets.items()}
+        result['consumer_predicates_by_slot'] = {arm: {slot: Counter(table[task]['oracle'] for task in sorted(reviewed)
+            if table[task]['result'] == slot) for slot in SOURCE_LOOKUP_RESULTS} for arm, table in records.items()}
+        result['predicate_pass_comparisons'] = {group: paired_summary({arm: [dict(question_sha256=task,
+            sample_index=0, success=table[task]['oracle'] == 'passed') for task in tasks]
+            for arm, table in records.items()}) for group, tasks in subsets.items() if tasks}
     result['slot_comparisons'] = {group: {outcome: paired_summary({arm: [dict(question_sha256=task,
-        sample_index=0, success=records[arm][task]['result'] == outcome) for task in tasks] for arm in SOURCE_LOOKUP_MODES})
+        sample_index=0, success=table[task]['result'] == outcome) for task in tasks] for arm, table in records.items()})
         for outcome in ('correct', 'wrong')} for group, tasks in subsets.items() if tasks}
     if judge is not None:
         scores = operand_scores(judge, attempts)
         result['task_success'] = {group: paired_summary({arm: [scores[arm][task] for task in tasks]
-            for arm in SOURCE_LOOKUP_MODES}) for group, tasks in (('full_split', subjects), ('matched_opportunity', matched)) if tasks}
+            for arm in records}) for group, tasks in {'full_split': subjects, 'matched_opportunity': matched,
+                'matched_reviewed_consumer': subsets.get('matched_reviewed_consumer', [])}.items() if tasks}
     return result
 def source_attempt(folder):
     attempt = operand_attempt(folder, 'withheld')
@@ -667,6 +709,8 @@ def main(argv=None):
     parser.add_argument('--confirmed', type=Path)
     parser.add_argument('--deployed', type=Path)
     parser.add_argument('--guided', type=Path)
+    parser.add_argument('--reminder', type=Path)
+    parser.add_argument('--route', type=Path)
     parser.add_argument('--judge', type=Path)
     parser.add_argument('--gold', type=Path)
     parser.add_argument('--checkpoint', type=Path)
@@ -688,6 +732,8 @@ def main(argv=None):
         parser.error('Scorer options require the choices command')
     if (args.guided is not None) != (args.kind == 'lookup'):
         parser.error('Pass --guided only with a lookup comparison')
+    if any(path is not None for path in (args.reminder, args.route)) and args.kind != 'lookup':
+        parser.error('Pass --reminder and --route only with a lookup comparison')
     if args.kind == 'operands':
         if args.confirmed is None or args.deployed is None:
             parser.error('Pass all three completed attempts with --input, --confirmed and --deployed')
@@ -695,7 +741,7 @@ def main(argv=None):
     elif args.kind == 'lookup':
         if args.confirmed is not None or args.deployed is not None:
             parser.error('Lookup comparison uses --input and --guided')
-        report = lookup_comparison(args.input, args.guided, args.judge)
+        report = lookup_comparison(args.input, args.guided, args.judge, reminder=args.reminder, route=args.route)
     else:
         if args.confirmed is not None or args.deployed is not None or args.judge is not None:
             parser.error('Operand attempt and judge paths require the operands command')

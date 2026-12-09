@@ -234,7 +234,7 @@ class StageTests(unittest.TestCase):
         manifest = dict(format=SOURCE_PROBE_FORMAT, cases={task: case})
         config = dict(self.config, contextual=dict(self.config['contextual'], variant='dataflow', top_k=4))
         points = []
-        for mode in ('control', 'guided'):
+        for mode in ('control', 'reminder', 'route', 'guided'):
             folder = self.runtime.root/mode
             dispatcher = dispatcher_class()(folder/'registry.json', Backend(), initial_registry=registry)
             protocol = dict(format=OPERAND_PROBE_FORMAT, mode='deployed', split='validation',
@@ -251,29 +251,35 @@ class StageTests(unittest.TestCase):
             runtime.observe(episode, 'report', dict(value=9), success=True, version=rival, arguments=inputs)
             selection = runtime.select(episode)
             self.assertEqual(selection['lookup_offer']['plan']['tool'], 'verify')
-            self.assertEqual('first call' in selection['note'], mode == 'guided')
-            if mode == 'guided':
+            self.assertEqual('Two live sources are ambiguous' in selection['note'], mode != 'control')
+            self.assertEqual('"tool":"verify"' in selection['note'], mode in ('route', 'guided'))
+            if mode in ('route', 'guided'):
                 runtime.assistant(episode, 'Call the evidence tool first')
                 acquired = runtime.observe(episode, 'verify', dict(value=12), success=True, version=probe,
                     arguments=inputs, source_consumer=True)
                 followup = runtime.select(episode)
                 self.assertTrue(followup['lookup_followup'])
+                self.assertFalse(followup['lookup_addition'])
                 self.assertNotIn('lookup_offer', followup)
                 hint, = followup['operand_hints']
                 args, bindings = resolve_arguments(dict(x=hint['value'], y=1), [acquired])
             else:
-                args, bindings = dict(x=9, y=1), []
+                args, bindings = dict(x=9 if mode == 'control' else 8, y=1), []
             runtime.assistant(episode, 'Consume the operand')
-            runtime.observe(episode, 'format', 13, success=True, version=consumer, arguments=args,
+            runtime.observe(episode, 'format', args['x']+args['y'], success=True, version=consumer, arguments=args,
                 bindings=bindings, source_consumer=True)
-            self.assertIs(runtime.check(episode, 'verify', inputs, [])['blocked'], mode == 'guided')
+            used = mode in ('route', 'guided')
+            self.assertIs(runtime.check(episode, 'verify', inputs, [])['blocked'], used)
             runtime.finish(episode)
             receipt = json.loads((folder/'outcomes.jsonl').read_text(encoding='utf-8'))['source_lookup']
-            self.assertEqual(receipt['result'], 'correct' if mode == 'guided' else 'wrong')
-            self.assertIs(receipt['called_first'], mode == 'guided')
-            self.assertIs(receipt['used'], mode == 'guided')
+            self.assertEqual(receipt['result'], {'control': 'wrong', 'reminder': 'other', 'route': 'correct', 'guided': 'correct'}[mode])
+            self.assertEqual(receipt['oracle'], 'passed' if used else 'failed')
+            self.assertIs(receipt['target_aligned'], True)
+            self.assertIs(receipt['called_first'], used)
+            self.assertIs(receipt['used'], used)
+            self.assertIs(receipt['followup_added'], False)
             points.append(receipt['eligible'])
-        self.assertEqual(points[0], points[1])
+        self.assertTrue(all(point == points[0] for point in points))
     def test_literal_candidates_cross_windows_and_restart_without_becoming_confirmed(self):
         for variant, batches in (('recurrence', 2), ('recurrence', 1), ('explicit', 1)):
             with self.subTest(variant=variant, batches=batches):
