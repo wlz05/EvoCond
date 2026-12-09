@@ -309,6 +309,7 @@ class Engine:
         output['exposure'] = exposure.build(result['access'], classes, selected, schemas)
         if self.operand_mode:
             output['note'] = evidence.REFERENCE_NOTE
+            output['operand_frontier'] = len(context['calls'])
             visible = context.get('operand_policy', {}).get('show_proposals', False)
             operand_probe = self.runtime.operand_probe
             hints = evidence.operands(self.registry['operands'], registry['semantic'],
@@ -332,7 +333,7 @@ class Engine:
             if output['operand_hints']:
                 hints = json.dumps(output['operand_hints'], separators=(',', ':')).replace('<', '\\u003c').replace('>', '\\u003e')
                 if any(row.get('status') == 'proposed' for row in output['operand_hints']):
-                    output['note'] += ' A proposed reference is based on matching values. Verify it against the task.'
+                    output['note'] += ' Verify proposed references against the current task.'
                 output['note'] += (' Optional argument references from this episode. Use a reference only if its value '
                     'fits the current task and argument. ' + hints)
         if probe:

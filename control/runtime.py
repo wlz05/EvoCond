@@ -472,8 +472,8 @@ class Runtime:
         if 'operand_counts' in context:
             selection = context['selection_cache'].get(context['assistant_turn'], {})
             context['operand_counts']['offered'] += len(selection.get('operand_hints', []))
-            if selection:
-                frontier = (context['assistant_turn'], len(context['calls']))
+            if 'operand_frontier' in selection:
+                frontier = (context['assistant_turn'], selection['operand_frontier'])
                 if self.collect_source_traces and not context.get('source_revised'):
                     context['source_trace_frontier'] = frontier
                 if 'operand_frontiers' in context:

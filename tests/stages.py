@@ -122,6 +122,7 @@ class StageTests(unittest.TestCase):
             selection = runtime.select(episode)
             self.assertEqual(selection['payload_hash'], selection['semantic_payload_hash'])
             self.assertFalse(runtime.context(episode)['operand_opportunities'])
+            runtime.observe(episode, 'add', {'value': 92}, version=source, success=True)
             runtime.assistant(episode, 'Use the value')
             points.append(runtime.context(episode)['operand_opportunities']['confirmed'])
             offers.append(runtime.context(episode)['operand_counts']['offered'])
@@ -132,7 +133,7 @@ class StageTests(unittest.TestCase):
             runtime.finish(episode)
             outcome = json.loads((folder/'outcomes.jsonl').read_text(encoding='utf-8'))
             if mode == 'withheld':
-                self.assertEqual(outcome['source_trace']['consumers'], [{'index': 1, 'frontier': 1}])
+                self.assertEqual(outcome['source_trace']['consumers'], [{'index': 2, 'frontier': 1}])
                 self.assertEqual(outcome['source_trace']['calls'][0]['result'], {'value': 91})
             else:
                 self.assertNotIn('source_trace', outcome)
