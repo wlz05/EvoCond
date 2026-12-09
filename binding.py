@@ -15,6 +15,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from time import monotonic
+from control import evidence
 from control.binding import FORMAT
 from control.contracts import publish, relative, strict_json
 from control.evidence import OPERAND_PROBE_MODES, SOURCE_ARMS, SOURCE_PROBE_FORMAT, SOURCE_TRACE_FORMAT, SOURCE_UNSCORED
@@ -163,14 +164,26 @@ def operand_attempt(folder, mode):
                            for key in ('prefix_sha256', 'candidates_sha256'))):
                 raise ValueError('Invalid first eligible turn')
     return dict(protocol=protocol, complete=complete, answers=answers, episodes=episodes)
-def source_pairs(task, trace, *, match_inputs=False):
-    'Propose unlabeled alternatives from executed pre-decision prefixes.'
+def trace_frontiers(trace):
     if (not isinstance(trace, dict) or set(trace) != {'format', 'status', 'calls', 'consumers'}
             or trace['format'] != SOURCE_TRACE_FORMAT or trace['status'] not in ('observed', 'revised')
             or not isinstance(trace['calls'], list) or not isinstance(trace['consumers'], list)):
         raise ValueError('Missing trusted source trace; collect it with the frozen checkpoint')
     if trace['status'] == 'revised' and (trace['calls'] or trace['consumers']):
         raise ValueError('A revised question cannot supply a stable source trace')
+    frontiers = {}
+    last = -1
+    for target in trace['consumers']:
+        if (not isinstance(target, dict) or set(target) != {'index', 'frontier'}
+                or any(type(target[key]) is not int for key in target)
+                or not 0 <= target['frontier'] <= target['index'] < len(trace['calls']) or target['index'] <= last):
+            raise ValueError('Invalid ordered consumer decision frontier')
+        last = target['index']
+        frontiers[last] = target['frontier']
+    return frontiers
+def source_pairs(task, trace, *, match_inputs=False):
+    'Propose unlabeled alternatives from executed pre-decision prefixes.'
+    frontiers = trace_frontiers(trace)
     ledger, seen = trace['calls'], set()
     occurrences = Counter()
     producers = []
@@ -192,18 +205,12 @@ def source_pairs(task, trace, *, match_inputs=False):
     found = {'distinct': [], 'equal': []}
     if match_inputs:
         found['disjoint'] = []
-    last = -1
-    for target in trace['consumers']:
-        if (not isinstance(target, dict) or set(target) != {'index', 'frontier'}
-                or any(type(target[key]) is not int for key in target)
-                or not 0 <= target['frontier'] <= target['index'] < len(ledger) or target['index'] <= last):
-            raise ValueError('Invalid ordered consumer decision frontier')
-        last = target['index']
-        consumer = ledger[last]
+    for index, frontier in frontiers.items():
+        consumer = ledger[index]
         if not consumer['success'] or not consumer['result_available'] or consumer['tool_version'] is None:
             continue
-        ready = [(key, source) for key, source in producers[:target['frontier']] if source is not None]
-        prefix = canonical_hash([row['sha256'] for row in ledger[:target['frontier']]])
+        ready = [(key, source) for key, source in producers[:frontier] if source is not None]
+        prefix = canonical_hash([row['sha256'] for row in ledger[:frontier]])
         counts = Counter(type(value) for _, source in ready for _, _, value in source['outputs']) if match_inputs else {}
         for (left, a), (right, b) in combinations(ready, 2):
             shared = sorted((p, q, h) for p, h in a['arguments'] for q, k in b['arguments'] if h == k)
@@ -231,11 +238,11 @@ def source_pairs(task, trace, *, match_inputs=False):
                     ]
                     # The packet gives neither producer the role of the observed operand.
                     sources.sort(key=lambda row: (row['selector']['tool_version'], row['selector']['occurrence']))
-                    item = dict(task_id=task, kind=kind, consumer=dict(producers[last][0], argument=field),
+                    item = dict(task_id=task, kind=kind, consumer=dict(producers[index][0], argument=field),
                         consumer_name=consumer['name'], sources=sources, shared_inputs=shared_inputs,
                         decision_prefix_sha256=prefix)
                     if match_inputs:
-                        item['input_match'] = dict(prefix_calls=target['frontier'], output_candidates=counts[type(observed)],
+                        item['input_match'] = dict(prefix_calls=frontier, output_candidates=counts[type(observed)],
                             slot_type=type(observed).__name__)
                     other = {key: value for key, value in consumer['arguments'].items() if key != field}
                     found[kind].append(dict(item, candidate_sha256=canonical_hash(item),
@@ -618,6 +625,106 @@ def choice_input(case, receipt):
                 or candidate['source'] != dict(call_id=prior[spec['occurrence']-1]['call_id'], path=spec['path'])):
             raise ValueError('Source choice does not reference the sealed earlier invocation')
     return data, labels, votes
+def witness_families(calibration, scores, tools):
+    'Extract the same literal witnesses used by the live memory writer.'
+    families = defaultdict(lambda: defaultdict(set))
+    for task, episode in calibration['episodes'].items():
+        if scores[task]['success'] is not True:
+            continue
+        trace = episode.get('source_trace')
+        frontiers = trace_frontiers(trace)
+        _, observations = evidence.operand_observations(trace['calls'], tools, frontiers=frontiers)
+        for (target, source, path, slot, rival), state in observations:
+            family = (target, path, slot, *sorted((source, rival)))
+            families[family][task].add(None if state == 'alias' else source)
+    return families
+def witness_banks(family, history):
+    'Replace one of two independent alias witnesses with a separating witness.'
+    aliases, separated = [], []
+    for task, readings in sorted(history.items()):
+        if readings == {None}:
+            aliases.append(task)
+        elif len(readings) == 1 and None not in readings:
+            separated.append((task, next(iter(readings))))
+    if len(aliases) < 2 or not separated:
+        return None
+    target, path, field, left, right = family
+    links = {(target, source, path, field, rival) for source, rival in ((left, right), (right, left))}
+    banks = {}
+    # Freeze the replacement by calibration question hash, independent of the test labels.
+    replacement, winner = separated[0]
+    for arm in ('alias', 'separated'):
+        window = {}
+        evidence.collect_contrasts(window, [(link, 'alias') for link in sorted(links)], aliases[0])
+        if arm == 'alias':
+            evidence.collect_contrasts(window, [(link, 'alias') for link in sorted(links)], aliases[1])
+        else:
+            link, = (link for link in links if link[1] == winner)
+            evidence.collect_contrasts(window, [(link, 'separated')], replacement)
+        banks[arm], _ = evidence.publish_operands(evidence.new_operands(contrast=True), set(), window, limit=2)
+    return banks, dict(common=aliases[0], repeat=aliases[1], separating=replacement,
+        alias_questions=len(aliases), separating_questions=len(separated),
+        mixed_questions=sum(len(readings) > 1 for readings in history.values()),
+        competing_directions=len({source for _, source in separated}) > 1)
+def witness_comparison(calibration_folder, test_folder, judge, checkpoint):
+    from control.runtime import verify_checkpoint
+    calibration = operand_attempt(calibration_folder, 'withheld')
+    test, cases = source_attempt(test_folder)
+    a, b = calibration['protocol'], test['protocol']
+    frozen = ('checkpoint_sha256', 'protocol_sha256', 'source_sha256', 'environment_sha256')
+    if (a['split'] != 'validation' or b['split'] != 'test' or a['dataset_sha256'] == b['dataset_sha256']
+            or not a.get('collect_source_traces') or not b.get('source_choices')
+            or any(a[key] != b[key] for key in frozen) or calibration['episodes'].keys() & test['episodes'].keys()
+            or file_digest(checkpoint/'checkpoint.json') != a['checkpoint_sha256']):
+        raise ValueError('Use separate validation traces and test choices from the same frozen checkpoint and environment')
+    verify_checkpoint(checkpoint, full=False)
+    source_report(test, cases)
+    tools = read_object(checkpoint/'method_runtime/runtime.json')['registry']['semantic']
+    scores = operand_scores(judge, {'withheld': calibration})['withheld']
+    families = witness_families(calibration, scores, tools)
+    coverage = Counter(scheduled=len(cases), test_questions=len(test['episodes']), calibration_questions=len(scores),
+        calibration_successes=sum(row['success'] is True for row in scores.values()), calibration_families=len(families))
+    decisions, scoped = {}, {name: Counter(correct=0, wrong=0, abstain=0) for name in ('alias', 'separated', 'recency')}
+    for task, case in sorted(cases.items()):
+        receipt = test['episodes'][task]['source_substitution']
+        if receipt['status'] != 'sensitive':
+            coverage[receipt['status']] += 1
+            continue
+        coverage['sensitive'] += 1
+        data, labels, _ = choice_input(case, receipt)
+        left, right = data['candidates']
+        target, slot, path = data['consumer'], data['slot'], left['source']['path']
+        if path != right['source']['path'] or left['version'] == right['version'] or target not in tools:
+            coverage['outside_fixed_source_pair'] += 1
+            continue
+        family = (target, path, slot, *sorted((left['version'], right['version'])))
+        selection = witness_banks(family, families.get(family, {}))
+        if selection is None:
+            coverage['insufficient_witnesses'] += 1
+            continue
+        banks, witnesses = selection
+        schemas = [dict(name=data['consumer_name'], tool_version=target)]
+        locations = {(item['source']['call_id'], item['source']['path']) for item in data['candidates']}
+        verdicts = {'recency': 'correct' if receipt['recency'] == 'correct' else 'wrong'}
+        scoped['recency'][verdicts['recency']] += 1
+        for arm, memory in banks.items():
+            hints = evidence.operands(memory, tools, schemas, data['prefix'], allow_proposals=True, slot=slot, locations=locations)
+            choice = hints[0]['value'][evidence.REFERENCE] if hints else None
+            label = next((label for item, label in zip(data['candidates'], labels) if item['source'] == choice), None)
+            verdict = 'abstain' if label is None else 'correct' if label == 'correct' else 'wrong'
+            verdicts[arm] = verdict
+            scoped[arm][verdict] += 1
+        coverage['matched'] += 1
+        coverage['competing_directions'] += witnesses['competing_directions']
+        decisions[task] = dict(family_sha256=canonical_hash(family), witnesses=witnesses, decisions=verdicts)
+    comparisons = {end: paired_summary({arm: [dict(question_sha256=task, sample_index=0,
+        success=row['decisions'][arm] == end) for task, row in decisions.items()] for arm in scoped})
+        for end in ('correct', 'wrong')} if decisions else {}
+    return dict(format='evocond_operand_witness_comparison_v1', calibration=a, test=b,
+        validation_outcomes_sha256=calibration['complete']['outcomes_sha256'],
+        validation_judge_sha256=file_digest(judge/'judge_protocol.json'), test_outcomes_sha256=test['complete']['outcomes_sha256'],
+        witnesses_per_bank=2, matched_families=len({row['family_sha256'] for row in decisions.values()}),
+        coverage=dict(coverage), decisions=scoped, comparisons=comparisons, cases=decisions)
 def catalogue_graph(path):
     if path is None:
         return {}, None
@@ -756,8 +863,9 @@ def score_checkpoint(checkpoint, output, panels, edges, scorer):
             context=scorer['context'], margin=scorer['score_margin']))
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('kind', choices=('events', 'paired', 'operands', 'sources', 'mine', 'seal', 'choices', 'lookup'))
+    parser.add_argument('kind', choices=('events', 'paired', 'operands', 'sources', 'mine', 'seal', 'choices', 'lookup', 'witnesses'))
     parser.add_argument('--input', type=Path, required=True)
+    parser.add_argument('--against', type=Path)
     parser.add_argument('--confirmed', type=Path)
     parser.add_argument('--deployed', type=Path)
     parser.add_argument('--guided', type=Path)
@@ -783,8 +891,12 @@ def main(argv=None):
     if args.kind == 'choices' and args.run and (args.output.exists() or not args.output.parent.is_dir()):
         parser.error('Source choice scoring requires a new file in an existing output directory')
     if args.kind != 'choices' and any(getattr(args, name) is not None for name in
-            ('checkpoint', 'graph', 'tensor_parallel', 'context', 'score_margin')):
+            ('graph', 'tensor_parallel', 'context', 'score_margin')):
         parser.error('Scorer options require the choices command')
+    if args.checkpoint is not None and args.kind not in ('choices', 'witnesses'):
+        parser.error('--checkpoint requires the choices or witnesses command')
+    if (args.against is not None) != (args.kind == 'witnesses'):
+        parser.error('--against specifies the completed test attempt for witnesses')
     if (args.guided is not None) != (args.kind == 'lookup'):
         parser.error('Pass --guided only with a lookup comparison')
     if any(path is not None for path in (args.reminder, args.route)) and args.kind != 'lookup':
@@ -797,6 +909,10 @@ def main(argv=None):
         if args.confirmed is not None or args.deployed is not None:
             parser.error('Lookup comparison uses --input and --guided')
         report = lookup_comparison(args.input, args.guided, args.judge, reminder=args.reminder, route=args.route)
+    elif args.kind == 'witnesses':
+        if args.checkpoint is None or args.judge is None or args.confirmed is not None or args.deployed is not None:
+            parser.error('Witnesses require a checkpoint and the validation judge directory')
+        report = witness_comparison(args.input, args.against, args.judge, args.checkpoint)
     else:
         if args.confirmed is not None or args.deployed is not None or args.judge is not None:
             parser.error('Operand attempt and judge paths require the operands command')

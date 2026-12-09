@@ -148,6 +148,18 @@ python -B binding.py choices --input "$completed_attempt" --checkpoint "$checkpo
 
 The source choice command verifies the exact paired checkpoint. It merges the actor shards locally with the vendored verl converter and uses those weights for the ToolGraph-style scorer. The temporary merged model uses the report directory's disk and is removed when scoring exits. The score command without `--run` checks the attempt, eligible cases and model identity without loading the model. Use a new report file and set `--tensor-parallel` and `--context` to fit the scoring allocation.
 
+### Equal-count evidence replacement
+
+Collect hints-withheld validation traces and score their frozen answer export with judge arm `withheld`. Separately collect test traces, seal independent source cases, and complete the test substitution with `--source-choices`. Use one checkpoint, one execution configuration, and disjoint question IDs for both splits. The witness comparison reads these completed attempts and the validation judge directory.
+
+```bash
+python -B binding.py witnesses --input "$validation_trace_attempt" \
+  --against "$test_source_attempt" --judge "$validation_judge" \
+  --checkpoint "$checkpoint" --output "$witness_report" --run
+```
+
+For each fixed producer pair and consumer slot, both temporary banks receive two successful validation questions. They share one equal-value witness. One bank receives another equal-value witness, and the other receives a separating witness. The replacement is fixed by validation question hash. Both banks use the deployed proposal rules to choose on the same frozen test prefix. The report gives full-split and reviewed-case coverage, correct and wrong choices, abstentions, and families with competing separation directions. A recency baseline chooses the latest of the same two sources without using the witnesses. The diagnostic measures source-choice transfer conditional on the frozen validation evidence. It uses completed executions and runs without loading or updating model weights.
+
 All three selectors receive the same two sources for one consumer slot. Recurrence and EvoCond apply their learned references to that pair. The ToolGraph-style $Q_{\mathrm{llm}}$ adapter reads the predecision history, prior results, tool contracts and the two resolved calls. It gives each call a 0–10 score in both candidate orders. Both passes must prefer the same source by `--score-margin` points (default 1). Ties, small margins and reversals are abstentions. Malformed scores or context overflow are counted separately. The report keeps missed and unaligned replays in the sealed-case denominator. For valid pairs, it reports correct, wrong and abstained choices separately on sensitive and interchangeable cases, plus per-question Recurrence-to-EvoCond transitions, paired accuracy intervals on sensitive cases and scorer cost.
 
 ToolGraph's paper describes catalog probes and a graph-derived action prior. The adapter uses the same neutral tool prior for both candidates since they call the same tool. By default, catalog evidence is the exact field-name relation. Pass `--graph` to add a separately prepared catalog with frozen schema or probe evidence. The JSON object has `format: evocond_toolgraph_catalog_v1` and an `edges` array. Each edge contains `source` and `consumer` tool version hashes, the source JSON Pointer `path`, consumer `argument`, `confidence` in `[0, 1]` and a short `evidence` string. Freeze the catalog and score margin before final test. The scorer input excludes the annotated label, expected result, natural consumer outcome and replay scores. [ToolGraph, §3.3 and §5](https://arxiv.org/html/2611.20569v1)

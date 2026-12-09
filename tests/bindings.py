@@ -304,6 +304,18 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(report['observed_wrong_value']['pairs']['shared_minus_disjoint']['mean_accuracy_delta'], 1)
         cases['f'*64]['input_match']['prefix_calls'] += 1
         self.assertEqual(audit_script.input_matched_sources(cases, episodes)['matched'], 0)
+    def test_equal_witness_budget_replaces_only_one_question_and_preserves_conflicts(self):
+        left, right, consumer = (char*64 for char in 'abc')
+        common, repeat, split, opposite, mixed = (f'{index:064x}' for index in range(5))
+        family = (consumer, '/id', 'order', left, right)
+        pool = {common: {None}, repeat: {None}, split: {right}, opposite: {left}, mixed: {left, None}}
+        banks, sample = audit_script.witness_banks(family, pool)
+        self.assertEqual(banks['alias']['proposals'], {})
+        self.assertEqual(banks['separated']['proposals'], {consumer: [[right, '/id', 'order', left]]})
+        self.assertEqual((sample['common'], sample['repeat'], sample['separating']), (common, repeat, split))
+        self.assertEqual(sample['mixed_questions'], 1)
+        self.assertTrue(sample['competing_directions'])
+        self.assertIsNone(audit_script.witness_banks(family, {common: {None, right}, repeat: {None}, split: {right}}))
     def receipt(self, task='base'):
         controls = {k: 'a'*64 for k in ('policy_hash', 'prefix_hash', 'candidate_hash', 'environment_hash', 'budget_hash')}
         cells = {k: {'executed': True, 'success': k.endswith('rebind'), 'controls': deepcopy(controls),
