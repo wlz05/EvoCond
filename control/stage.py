@@ -100,17 +100,36 @@ class Engine:
         self.operand_window = (set(), {})
         self.recurrence_window = {}
         self.witness_pool = {}
+        self.witness_totals = dict(rollouts=0, calls=0)
         self.actor = runtime.policy_hash
         self.freeze()
     def freeze(self):
         self.registry = deepcopy(self.runtime.dispatcher.registry)
+        self.witness_deployment = None
         # Eq. (19): b_e binds adoption credit to actor, bank and read geometry.
         self.bottom = dynamic.digest(dict(actor=self.actor, encoder=self.encoder_id, adoption_protocol=bandit.PROTOCOL, registry=dynamic.digest(self.registry),
             alignment=dynamic.digest(self.alignment), whole=dynamic.digest(self.whole), metric=dynamic.digest(self.metric), options=self.options))
-        witness_identity = {'witness_sha256': dynamic.digest(self.witness_pool)} if self.witness_study else {}
+        witness_identity = dict(witness_sha256=dynamic.digest(self.witness_pool),
+            witness_totals=self.witness_totals) if self.witness_study else {}
         self.snapshot = dynamic.digest(dict(format=FORMAT, phase=self.phase, actor=self.actor, encoder=self.encoder_id, adoption_protocol=bandit.PROTOCOL,
             registry=dynamic.digest(self.registry), alignment=dynamic.digest(self.alignment), whole=dynamic.digest(self.whole), metric=dynamic.digest(self.metric),
             teacher=dynamic.digest(self.teacher), teacher_bottom=self.teacher_bottom, options=self.options, **witness_identity))
+    def deployed_witness_memory(self):
+        probe = self.runtime.operand_probe or {}
+        arm = probe.get('witness_arm')
+        if arm is None:
+            return self.registry['operands'], None
+        if self.witness_deployment is None:
+            if not self.witness_study or dynamic.digest(self.witness_pool) != probe['witness_pool_sha256']:
+                raise ValueError('Witness deployment does not match the restored training pool')
+            base = self.registry['operands']
+            if base['proposals']:
+                raise ValueError('Matched witness arms require a shared explicit-only bank')
+            banks, support = evidence.fit_witness_banks(base, self.witness_pool, self.options['limit'])
+            bank = banks[arm]
+            self.witness_deployment = bank, dict(bank_sha256=dynamic.digest(bank), support=support,
+                training=deepcopy(self.witness_totals))
+        return self.witness_deployment
     def deployed_teacher(self):
         # Eqs. (18)-(19): a changed execution basis starts from semantic adoption.
         return self.teacher if self.teacher is not None and self.teacher_bottom == self.bottom else None
@@ -354,8 +373,10 @@ class Engine:
             output['operand_frontier'] = len(context['calls'])
             visible = context.get('operand_policy', {}).get('show_proposals', False)
             operand_probe = self.runtime.operand_probe
-            hints = evidence.operands(self.registry['operands'], registry['semantic'],
-                output['schemas'], context['calls'], allow_proposals=visible) if self.operand_memory else []
+            hints = []
+            if self.operand_memory:
+                memory, _ = self.deployed_witness_memory()
+                hints = evidence.operands(memory, registry['semantic'], output['schemas'], context['calls'], allow_proposals=visible)
             if operand_probe is not None:
                 # Record eligibility before revealing or suppressing either tier.
                 output['operand_opportunities'] = {}
@@ -583,8 +604,9 @@ class Engine:
                 references=sum(row['operand_counts']['references'] for row in training),
                 matched_hints=sum(row['operand_counts']['matched_hints'] for row in training), **operand_report)
         if self.witness_study:
-            report['witness_training'] = dict(pool_sha256=dynamic.digest(pool), retained_families=len(pool),
-                actor_rollouts=len(training), executed_calls=sum(row.get('witness_calls', 0) for row in training))
+            totals = dict(rollouts=self.witness_totals['rollouts']+len(training),
+                calls=self.witness_totals['calls']+sum(row.get('witness_calls', 0) for row in training))
+            report['witness_training'] = dict(pool_sha256=dynamic.digest(pool), retained_families=len(pool), **totals)
         if self.operand_inference:
             report['operand_policy'] = dict(
                 show_proposal_questions=sum(rows[0]['operand_policy']['show_proposals'] for rows in groups.values()),
@@ -609,6 +631,7 @@ class Engine:
             self.recurrence_window = shadow
         if self.witness_study:
             self.witness_pool = pool
+            self.witness_totals = totals
         self.metric, self.teacher, self.alignment = next_metric, next_teacher, next_alignment
         self.teacher_bottom = next_teacher_bottom
         self.whole = next_whole
@@ -620,7 +643,7 @@ class Engine:
     def state(self):
         if self.pending_registry is not None:
             raise ValueError('Checkpoint only at the paired actor/memory window barrier')
-        witnesses = {'witness_pool': deepcopy(self.witness_pool)} if self.witness_study else {}
+        witnesses = dict(witness_pool=deepcopy(self.witness_pool), witness_totals=deepcopy(self.witness_totals)) if self.witness_study else {}
         return dict(format=FORMAT, phase=self.phase, snapshot=self.snapshot, actor=self.actor, encoder_id=self.encoder_id, adoption_protocol=bandit.PROTOCOL,
             options=deepcopy(self.options), registry_hash=dynamic.digest(self.registry), alignment=deepcopy(self.alignment), whole=deepcopy(self.whole), metric=deepcopy(self.metric),
             teacher=deepcopy(self.teacher), teacher_bottom=self.teacher_bottom,
@@ -654,7 +677,12 @@ class Engine:
         witness_identity = {}
         if self.witness_study:
             evidence.validate_witness_pool(state.get('witness_pool'))
-            witness_identity['witness_sha256'] = dynamic.digest(state['witness_pool'])
+            totals = state.get('witness_totals')
+            if (not isinstance(totals, dict) or set(totals) != {'rollouts', 'calls'}
+                    or any(type(value) is not int or value < 0 for value in totals.values())
+                    or totals['calls'] > totals['rollouts']*(self.options['horizon_steps']-1)):
+                raise ValueError('Invalid witness training rollout and tool totals')
+            witness_identity.update(witness_sha256=dynamic.digest(state['witness_pool']), witness_totals=totals)
         expected = dynamic.digest(dict(format=FORMAT, phase=state['phase'], actor=state['actor'], encoder=self.encoder_id,
             adoption_protocol=bandit.PROTOCOL, registry=state['registry_hash'], alignment=dynamic.digest(state['alignment']),
             whole=dynamic.digest(state.get('whole')), metric=dynamic.digest(state['metric']),
@@ -677,6 +705,7 @@ class Engine:
         self.operand_window = (set(), {})
         self.recurrence_window = {}
         self.witness_pool = deepcopy(state['witness_pool']) if self.witness_study else {}
+        self.witness_totals = deepcopy(state['witness_totals']) if self.witness_study else dict(rollouts=0, calls=0)
         self.groups, self.logs = {}, []
         self.freeze()
         if self.snapshot != state['snapshot']:

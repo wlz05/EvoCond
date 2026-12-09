@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
-from control import dynamic, mixing as fusion, identity, relations, stage
+from control import dynamic, evidence, mixing as fusion, identity, relations, stage
 from control.runtime import Runtime, task_identity
 from control.evidence import OPERAND_PROBE_FORMAT, OPERAND_PROBE_MODES, REFERENCE, new_operands, resolve_arguments
 from control.evidence import SOURCE_PROBE_FORMAT, canonical_hash
@@ -280,6 +280,49 @@ class StageTests(unittest.TestCase):
             self.assertIs(receipt['followup_added'], False)
             points.append(receipt['eligible'])
         self.assertTrue(all(point == points[0] for point in points))
+    def test_witness_deployment_uses_one_trained_pool_and_preserves_tool_budget(self):
+        question = 'sum and format the requested value'
+        task = task_identity(question)
+        registry = deepcopy(self.dispatcher.registry)
+        first, rival, consumer = (registry['aliases'][name] for name in ('add', 'report', 'format'))
+        pool = {}
+        pair = (consumer, first, '/value', 'x', rival)
+        for base, kind in (('a'*64, 'alias'), ('b'*64, 'alias'), ('c'*64, 'separated')):
+            evidence.record_witnesses(pool, [(pair, kind)], base)
+        case = dict(consumer=dict(tool_version=consumer, occurrence=1, argument='x'),
+            correct=dict(tool_version=first, path='/value', occurrence=1),
+            decoy=dict(tool_version=rival, path='/value', occurrence=1),
+            shared_input=dict(correct='/x', decoy='/x'), oracle=dict(path='', equals=8),
+            verified_values=dict(correct=canonical_hash(7), decoy=canonical_hash(9), shared_input=canonical_hash(5)),
+            decision=dict(prefix_sha256='d'*64, other_arguments_sha256=canonical_hash({'y': 1})))
+        manifest = dict(format=SOURCE_PROBE_FORMAT, cases={task: case})
+        config = dict(self.config, contextual=dict(self.config['contextual'], variant='witnesses', top_k=4, horizon_steps=4))
+        for arm in evidence.WITNESS_ARMS:
+            folder = self.runtime.root/arm
+            dispatcher = dispatcher_class()(folder/'registry.json', Backend(), initial_registry=registry)
+            protocol = dict(format=OPERAND_PROBE_FORMAT, mode='deployed', split='test', witness_arm=arm,
+                witness_tool_budget=3, witness_pool_sha256=canonical_hash(pool), source_cases_sha256=canonical_hash(manifest),
+                checkpoint_sha256='a'*64, dataset_sha256='b'*64, protocol_sha256='c'*64, source_sha256='d'*64,
+                environment_sha256='e'*64)
+            runtime = Runtime(config, dispatcher, encoder=Encoder(), probe_root=folder,
+                operand_probe=protocol, source_manifest=manifest)
+            runtime.engine.witness_pool = deepcopy(pool)
+            runtime.engine.freeze()
+            runtime.engine.restore(runtime.engine.state())
+            episode = runtime.begin(question, PLAN, split='test')
+            inputs = dict(x=5, y=6)
+            runtime.select(episode)
+            runtime.assistant(episode, 'Read the result')
+            runtime.observe(episode, 'add', dict(value=7), success=True, version=first, arguments=inputs)
+            runtime.observe(episode, 'report', dict(value=9), success=True, version=rival, arguments=inputs)
+            hints = runtime.select(episode)['operand_hints']
+            self.assertEqual(bool(hints), arm == 'separated')
+            runtime.assistant(episode, 'Use the tool input')
+            runtime.observe(episode, 'format', 8, success=True, version=consumer, arguments=dict(x=7, y=1), source_consumer=True)
+            self.assertTrue(runtime.check(episode, 'format', {}, [])['blocked'])
+            runtime.finish(episode)
+            receipt = json.loads((folder/'outcomes.jsonl').read_text(encoding='utf-8'))['witness_deployment']
+            self.assertEqual((receipt['calls'], receipt['result'], receipt['oracle']), (3, 'correct', 'passed'))
     def test_literal_candidates_cross_windows_and_restart_without_becoming_confirmed(self):
         for variant, batches in (('recurrence', 2), ('recurrence', 1), ('explicit', 1)):
             with self.subTest(variant=variant, batches=batches):

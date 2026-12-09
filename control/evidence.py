@@ -458,7 +458,7 @@ def operand_probe(value):
             raise ValueError('Collect source traces in a separate hints-withheld attempt')
         fields.add('collect_source_traces')
     if isinstance(value, dict) and 'source_cases_sha256' in value:
-        if value.get('mode') != ('deployed' if 'source_lookup' in value else 'withheld'):
+        if value.get('mode') != ('deployed' if {'source_lookup', 'witness_arm'} & value.keys() else 'withheld'):
             raise ValueError('Source substitution uses the hints-withheld trajectory')
         controls += ('source_cases_sha256',)
     if isinstance(value, dict) and 'source_lookup' in value:
@@ -467,9 +467,17 @@ def operand_probe(value):
             raise ValueError('Source lookup requires a deployed operand evaluation with sealed cases')
         fields.update(('source_lookup', 'source_lookup_budget'))
     if isinstance(value, dict) and 'source_choices' in value:
-        if value['source_choices'] is not True or 'source_cases_sha256' not in controls or 'source_lookup' in fields:
+        if (value['source_choices'] is not True or 'source_cases_sha256' not in controls
+                or {'source_lookup', 'witness_arm'} & value.keys()):
             raise ValueError('Source choice capture requires a sealed source substitution attempt')
         fields.add('source_choices')
+    if isinstance(value, dict) and 'witness_arm' in value:
+        if (value['witness_arm'] not in WITNESS_ARMS or 'source_cases_sha256' not in controls
+                or value.get('split') != 'test' or 'source_lookup' in value
+                or type(value.get('witness_tool_budget')) is not int or value['witness_tool_budget'] < 1):
+            raise ValueError('Witness deployment requires sealed test cases and its common tool budget')
+        fields.update(('witness_arm', 'witness_tool_budget'))
+        controls += ('witness_pool_sha256',)
     if (not isinstance(value, dict) or set(value) != fields.union(controls)
             or value['format'] != OPERAND_PROBE_FORMAT or value['mode'] not in OPERAND_PROBE_MODES
             or value['split'] not in ('validation', 'test')

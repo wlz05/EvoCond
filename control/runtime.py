@@ -256,6 +256,9 @@ class Runtime:
             if probe_root is None or (config.get('contextual') or {}).get('variant') not in BINDING_MODES:
                 raise ValueError('Operand probes require an isolated operand-memory runtime')
             self.operand_probe = validate_probe(operand_probe)
+            if 'witness_arm' in self.operand_probe and (config['contextual']['variant'] != 'witnesses'
+                    or self.operand_probe['witness_tool_budget'] != config['contextual']['horizon_steps']-1):
+                raise ValueError('Witness deployment must preserve its training tool budget')
         self.source_cases = {}
         self.collect_source_traces = (self.operand_probe or {}).get('collect_source_traces', False)
         source_hash = (self.operand_probe or {}).get('source_cases_sha256')
@@ -706,11 +709,14 @@ class Runtime:
             if self.engine is not None and self.engine.witness_study:
                 updates['witness_calls'] = context.get('witness_calls', 0)+1
             lookup_mode = (self.operand_probe or {}).get('source_lookup')
+            witness_arm = (self.operand_probe or {}).get('witness_arm')
+            if witness_arm and source_consumer:
+                updates['witness_consumers'] = [*context.get('witness_consumers', []), record['call_id']]
             if lookup_mode:
                 updates['source_lookup_tool_calls'] = context.get('source_lookup_tool_calls', 0)+1
                 if source_consumer:
                     updates['source_lookup_consumers'] = [*context.get('source_lookup_consumers', []), record['call_id']]
-            case = self.source_cases.get(context['task_id']) if source_consumer and not lookup_mode else None
+            case = self.source_cases.get(context['task_id']) if source_consumer and not (lookup_mode or witness_arm) else None
             lookup = context.get('source_lookup')
             if source_consumer and lookup is not None and not context.get('source_revised'):
                 plan = lookup['plan']
@@ -821,7 +827,15 @@ class Runtime:
                 calls=[] if revised else context['calls'], consumers=context.get('source_trace_consumers', []))
         case = self.source_cases.get(context['task_id'])
         lookup_mode = (self.operand_probe or {}).get('source_lookup')
-        if lookup_mode:
+        if (self.operand_probe or {}).get('witness_arm'):
+            from control.evidence import lookup_result
+            _, deployment = self.engine.deployed_witness_memory()
+            outcome['witness_deployment'] = dict(deployment, calls=context.get('witness_calls', 0))
+            if case is not None:
+                result, oracle = ('revised', 'unscored') if context.get('source_revised') else lookup_result(
+                    case, context['calls'], context.get('witness_consumers', ()))
+                outcome['witness_deployment'].update(result=result, oracle=oracle)
+        elif lookup_mode:
             from control.evidence import lookup_result
             lookup = context.get('source_lookup')
             decision = None if lookup is None else {key: lookup[key] for key in ('turn', 'prefix_sha256', 'candidates_sha256')}

@@ -23,7 +23,7 @@ from control.runtime import validate_config as validate_runtime
 from control.runtime import execution_context_fingerprint
 from control.runtime import verify_checkpoint
 from control.runtime import FORMAT as RUNTIME_FORMAT
-from control.evidence import OPERAND_PROBE_FORMAT, OPERAND_PROBE_MODES, SOURCE_LOOKUP_MODES, operand_probe, source_cases
+from control.evidence import OPERAND_PROBE_FORMAT, OPERAND_PROBE_MODES, SOURCE_LOOKUP_MODES, WITNESS_ARMS, operand_probe, source_cases
 from splits import audit, file_digest, rows
 from convert import prepared, validate_official_row, question_hash
 from control.contracts import publish, relative, strict_json
@@ -417,7 +417,7 @@ def search_protocol(path, cell, frozen, root, arm, workspace):
         protocol_sha256=canonical_hash(spec)), str(actor)
 
 def operand_protocol(frozen, current, split, mode, resume, environment_hash, source_manifest=None,
-                     collect_source_traces=False, source_choices=False, source_lookup=None):
+                     collect_source_traces=False, source_choices=False, source_lookup=None, witness_arm=None, witness_pool=None):
     from control.stage import BINDING_MODES
     config = frozen['config']
     if (config.get('contextual') or {}).get('variant') not in BINDING_MODES:
@@ -437,6 +437,9 @@ def operand_protocol(frozen, current, split, mode, resume, environment_hash, sou
     if source_lookup is not None:
         protocol['source_lookup'] = source_lookup
         protocol['source_lookup_budget'] = config['budget']['max_turns']
+    if witness_arm is not None:
+        protocol.update(witness_arm=witness_arm, witness_pool_sha256=canonical_hash(witness_pool),
+            witness_tool_budget=config['budget']['max_turns'])
     return operand_probe(protocol)
 
 def launch_spec(frozen, root, arm, *, stage="train", split="validation", resume=None, attempt="attempt"):
@@ -615,6 +618,7 @@ def main():
     parser.add_argument('--source-probe', help='Annotated source pairs for source replay or lookup evaluation')
     parser.add_argument('--source-choices', action='store_true', help='Capture a matched three-arm source decision panel')
     parser.add_argument('--source-lookup', choices=SOURCE_LOOKUP_MODES, help='Evaluate the optional evidence lookup with matched budgets')
+    parser.add_argument('--witness-arm', choices=WITNESS_ARMS, help='Deploy one matched witness bank on the locked test split')
     parser.add_argument('--collect-source-traces', action='store_true',
         help='Record structured call evidence from a hints-withheld evaluation')
     parser.add_argument("--run", action="store_true")
@@ -627,7 +631,10 @@ def main():
         parser.error('--operand-probe requires evaluate and its paired --resume checkpoint')
     if args.source_lookup and (args.operand_probe != 'deployed' or not args.source_probe or args.source_choices):
         parser.error('--source-lookup requires --operand-probe deployed and --source-probe')
-    if args.source_probe and not args.source_lookup and args.operand_probe != 'withheld':
+    if args.witness_arm and (args.operand_probe != 'deployed' or args.split != 'test' or not args.source_probe
+            or args.source_lookup or args.source_choices):
+        parser.error('--witness-arm requires deployed test evaluation and independently sealed --source-probe cases')
+    if args.source_probe and not (args.source_lookup or args.witness_arm) and args.operand_probe != 'withheld':
         parser.error('--source-probe requires --operand-probe withheld')
     if args.source_choices and not args.source_probe:
         parser.error('--source-choices requires --source-probe')
@@ -658,7 +665,7 @@ def main():
         parser.error("Test remains sealed. Explicit --allow-test is required for final evaluation")
     current = freeze(frozen['config'])
     compatible = deepcopy(current)
-    if args.search_probe or args.operand_probe:
+    if args.search_probe or (args.operand_probe and not args.witness_arm):
         for key in ('method_source', 'official_source'):
             compatible['fingerprints'][key] = frozen['fingerprints'][key]
     if compatible != frozen:
@@ -668,23 +675,38 @@ def main():
     attempt = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     resume = str((workspace/args.resume).resolve()) if args.resume else None
     source_manifest = None
+    witness_pool = None
+    variant = (frozen['config'].get('contextual') or {}).get('variant')
     if args.operand_probe:
         from control.stage import BINDING_MODES
-        if (frozen['config'].get('contextual') or {}).get('variant') not in BINDING_MODES:
-            parser.error('--operand-probe requires an explicit, recurrence or dataflow checkpoint')
+        if variant not in BINDING_MODES:
+            parser.error('--operand-probe requires an operand-memory checkpoint')
     if args.source_probe:
         source_manifest = source_cases(read(relative(workspace, args.source_probe)))
         dataset = Path(frozen['config']['datasets'][args.split])
         prepared_from = source_manifest.get('preparation')
-        if args.source_choices or args.source_lookup:
-            from control.evidence import CONTRAST_BINDINGS
-            bank = read(Path(resume)/'method_runtime/runtime.json')['registry']
-            if ((frozen['config'].get('contextual') or {}).get('variant') != 'dataflow'
+        if args.source_choices or args.source_lookup or args.witness_arm:
+            from control.evidence import CONTRAST_BINDINGS, validate_witness_pool
+            state = read(Path(resume)/'method_runtime/runtime.json')
+            bank = state['registry']
+            allowed = ('dataflow',) if args.source_lookup else ('witnesses',) if args.witness_arm else ('dataflow', 'witnesses')
+            if (variant not in allowed
                     or bank.get('operands', {}).get('format') != CONTRAST_BINDINGS
                     or prepared_from is None or any('decision' not in case for case in source_manifest['cases'].values())):
-                raise ValueError('Source lookup and choices require a Dataflow bank and independently sealed decisions')
+                raise ValueError('Source diagnostics require the specified contrast bank and independently sealed decisions')
             if args.source_choices and 'operand_recurrence' not in bank:
                 raise ValueError('Source choices require the paired Recurrence shadow')
+            if args.witness_arm:
+                origin = state['contextual']
+                schedule = frozen['schedule']
+                budget = frozen['config']['budget']
+                steps = schedule['batches_per_epoch']*budget['epochs']
+                expected_rollouts = frozen['split_audit']['datasets']['train']['rows']*budget['epochs']*budget['rollouts']
+                if (origin['phase'] != steps or state['policy_step'] != steps
+                        or origin['witness_totals']['rollouts'] != expected_rollouts):
+                    raise ValueError('Use the final scheduled actor and training evidence checkpoint in both arms')
+                witness_pool = origin['witness_pool']
+                validate_witness_pool(witness_pool)
         if prepared_from is not None and (
                 prepared_from['checkpoint_sha256'] != file_digest(Path(resume)/'checkpoint.json')
                 or prepared_from['dataset_sha256'] != file_digest(dataset) or prepared_from['split'] != args.split):
@@ -733,6 +755,9 @@ def main():
             if args.source_lookup:
                 preview['source_lookup'] = args.source_lookup
                 preview['source_lookup_budget'] = frozen['config']['budget']['max_turns']
+            if args.witness_arm:
+                preview['witness_arm'] = args.witness_arm
+                preview['witness_pool_sha256'] = canonical_hash(witness_pool)
         if args.collect_source_traces:
             preview['collect_source_traces'] = True
     print(json.dumps(dict(preview, log=env['LOG_PATH'])))
@@ -759,7 +784,8 @@ def main():
             if source_manifest is not None:
                 write_new(target/'sources.json', source_manifest)
             write_new(probe_file, operand_protocol(frozen, current, args.split, args.operand_probe,
-                resume, environment_hash, source_manifest, args.collect_source_traces, args.source_choices, args.source_lookup))
+                resume, environment_hash, source_manifest, args.collect_source_traces, args.source_choices, args.source_lookup,
+                args.witness_arm, witness_pool))
         write_new(record, {"command": command, "stage": args.stage, "split": args.split,
                            "protocol_sha256": canonical_hash(frozen),
                            "resume": args.resume if probe is None else Path(resume).relative_to(workspace).as_posix(),
