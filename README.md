@@ -127,6 +127,12 @@ python -B binding.py sources --input "$completed_attempt"
 
 The actor runs once. Both source values must be present before it chose the consumer call. After the episode, the evaluator repeats that exact tool version in isolation with its other resolved parameters fixed. The natural call must match one arm's value and its replay must reproduce the natural result. A scored pair is sensitive if only the annotated source satisfies the oracle and invariant if both satisfy it. The report separates hint choices on these two groups and counts what choosing the most recent of the same two sources would select. Equal values, missing calls, input mismatches and failed controls stay in the scheduled denominator with their status. The ordinary paired evaluation measures the effect of showing hints on whole-task success.
 
+#### Match shared and disjoint inputs
+
+Pass `--match-inputs` to both `binding.py mine` and `binding.py seal`. The miner adds distinct-value pairs where both producers have observed scalar inputs with no exact value in common. Both input lists must fit the scan limit. Set `shared_input` to `null` when reviewing a `disjoint` candidate and verify both sources and the consumer predicate against the independent reference as usual. Shared candidates retain the pointer-based check. Replay verifies the recorded input condition again.
+
+The `sources` report matches sealed questions by producer and consumer versions, argument, value type, prefix length, and number of same-type output fields within the scan limit. Matching uses those attributes before consulting replay results. The report retains unmatched cases and shows the wrong-value difference among pairs where both substitutions establish a sensitive slot. The mining report gives candidate coverage over the full scheduled split. Input disjointness describes the two calls' observed arguments and leaves earlier common causes open.
+
 ### Matched source choices
 
 Train `dataflow` from a fresh study root with this version. The checkpoint saves a Recurrence shadow bank alongside EvoCond. Both banks learn from the same write-eligible training episodes and predecision call frontiers. The shadow bank stays out of actor prompts. Earlier checkpoints without this bank can still run the ordinary source substitution test. The matched comparison requires the shadow bank from training.

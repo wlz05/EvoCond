@@ -424,7 +424,7 @@ def source_cases(value):
             raise ValueError('Invalid source preparation or holdout provenance')
     for task, case in value['cases'].items():
         if (not isinstance(task, str) or VERSION.fullmatch(task) is None or not isinstance(case, dict)
-                or set(case)-{'verified_values', 'decision'} != {'consumer', 'correct', 'decoy', 'shared_input', 'oracle'}):
+                or set(case)-{'verified_values', 'decision', 'input_match'} != {'consumer', 'correct', 'decoy', 'shared_input', 'oracle'}):
             raise ValueError('Invalid source probe question or case fields')
         target = case['consumer']
         if (not selector(target, 'argument') or not isinstance(target['argument'], str)
@@ -438,12 +438,19 @@ def source_cases(value):
         if shared is not None and (not isinstance(shared, dict) or set(shared) != set(SOURCE_ARMS)
                 or not all(pointer(path) for path in shared.values())):
             raise ValueError('Shared input needs one input pointer per source')
+        if 'input_match' in case:
+            match = case['input_match']
+            if (not isinstance(match, dict) or set(match) != {'prefix_calls', 'output_candidates', 'slot_type'}
+                    or any(type(match[key]) is not int or match[key] < 2 for key in ('prefix_calls', 'output_candidates'))
+                    or match['slot_type'] not in ('str', 'int', 'float') or 'preparation' not in value or 'decision' not in case):
+                raise ValueError('Input matching requires a sealed prefix and exact matching characteristics')
         if 'verified_values' in case or 'preparation' in value:
             verified = case.get('verified_values')
-            if (shared is None or not isinstance(verified, dict) or set(verified) != {'correct', 'decoy', 'shared_input'}
+            fields = set(SOURCE_ARMS) | ({'shared_input'} if shared is not None else set())
+            if (shared is None and 'input_match' not in case or not isinstance(verified, dict) or set(verified) != fields
                     or any(not isinstance(item, str) or VERSION.fullmatch(item) is None for item in verified.values())
                     or verified['correct'] == verified['decoy']):
-                raise ValueError('Prepared cases require distinct verified source hashes and a shared input hash')
+                raise ValueError('Prepared cases require distinct independently verified source values')
         if 'decision' in case:
             decision = case['decision']
             if (not isinstance(decision, dict) or set(decision) != {'prefix_sha256', 'other_arguments_sha256'}
@@ -518,8 +525,14 @@ def source_anchor(case, call, ledger, registry, hints, *, frontier, choice_state
             return dict(common, status='shared_input_mismatch', shared_input='mismatch')
         common['shared_input'] = 'matched'
         common['shared_input_sha256'] = inputs[0]
+    elif 'input_match' in case:
+        left, right = ({value for _, value in _fields(sources[arm]['arguments'], arrays=True)} for arm in SOURCE_ARMS)
+        if not left or not right or left & right:
+            return dict(common, status='shared_input_mismatch', shared_input='mismatch')
+        common['shared_input'] = 'disjoint'
     verified = case.get('verified_values')
-    if verified is not None and verified != dict(value_hashes, shared_input=common.get('shared_input_sha256')):
+    checked = dict(value_hashes, shared_input=common['shared_input_sha256']) if 'shared_input_sha256' in common else value_hashes
+    if verified is not None and verified != checked:
         return dict(common, status='reviewed_values_changed')
     arguments = call['arguments']
     untouched = {key: value for key, value in arguments.items() if key != field}

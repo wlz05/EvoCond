@@ -228,15 +228,16 @@ class DiagnosticTests(unittest.TestCase):
         self.assertIsNone(audit_script.choice_verdict(dict(A=8, B=8), dict(A=8, B=8), 1))
         with self.assertRaises(ValueError):
             audit_script.choice_verdict(dict(A=True, B=2), dict(A=2, B=8), 1)
-    def source_pairs(self):
+    def source_pairs(self, *, task='e'*64, match_inputs=False, disjoint=False):
+        profile = {'a_limit': 2, 'owner': 'other'} if disjoint else {'a_limit': 1, 'owner': 'acct'}
         calls = [
             call_record('one', 'lookup', 'a'*64, True, {'a_limit': 1, 'customer': 'acct'}, {'id': 'right'}),
-            call_record('two', 'profile', 'b'*64, True, {'a_limit': 1, 'owner': 'acct'}, {'id': 'wrong', 'echo': 'right'}),
+            call_record('two', 'profile', 'b'*64, True, profile, {'id': 'wrong', 'echo': 'right'}),
             call_record('three', 'later', 'c'*64, True, {'owner': 'acct'}, {'id': 'third'}),
             call_record('four', 'track', 'd'*64, True, {'order': 'right'}, {'status': 'delivered'}),
         ]
-        return audit_script.source_pairs('e'*64, dict(format=SOURCE_TRACE_FORMAT,
-            status='observed', calls=calls, consumers=[dict(index=3, frontier=2)]))
+        return audit_script.source_pairs(task, dict(format=SOURCE_TRACE_FORMAT,
+            status='observed', calls=calls, consumers=[dict(index=3, frontier=2)]), match_inputs=match_inputs)
     def test_shared_input_mining_preserves_equal_values_and_excludes_late_sources(self):
         result = self.source_pairs()
         distinct, = result['distinct']
@@ -281,6 +282,28 @@ class DiagnosticTests(unittest.TestCase):
             with self.subTest(index=index), self.assertRaises(ValueError):
                 audit_script.seal_source_cases(packet, dict(reviews={identity: dict(review, correct_index=index)}),
                     truth, gold_hash='d'*64, truth_hash='f'*64)
+    def test_disjoint_input_controls_match_only_same_prefix_characteristics(self):
+        shared, = self.source_pairs(match_inputs=True)['distinct']
+        disjoint_pairs = self.source_pairs(task='f'*64, match_inputs=True, disjoint=True)
+        disjoint, = disjoint_pairs['disjoint']
+        self.assertEqual(disjoint_pairs['distinct'], [])
+        self.assertEqual(disjoint['input_match'], shared['input_match'])
+        self.assertEqual(disjoint['shared_inputs'], [])
+        controls = dict(split='validation', checkpoint_sha256='a'*64, dataset_sha256='b'*64)
+        packet = dict(controls=controls, trace_sha256='c'*64, candidates=[shared, disjoint])
+        review = dict(correct_index=0, correct='/order', decoy='/other', oracle=dict(path='/status', truth='/status'))
+        gold = dict(reviews={shared['candidate_sha256']: dict(review, shared_input=dict(paths=['/customer', '/owner'], truth='/account')),
+            disjoint['candidate_sha256']: dict(review, shared_input=None)})
+        truth = {row['task_id']: dict(order='right', other='wrong', account='acct', status='in_transit') for row in (shared, disjoint)}
+        cases = audit_script.seal_source_cases(packet, gold, truth, gold_hash='d'*64, truth_hash='f'*64)['cases']
+        self.assertEqual(set(cases['f'*64]['verified_values']), {'correct', 'decoy'})
+        episodes = {'e'*64: dict(source_substitution=dict(status='sensitive', natural_source_value='decoy')),
+            'f'*64: dict(source_substitution=dict(status='sensitive', natural_source_value='correct'))}
+        report = audit_script.input_matched_sources(cases, episodes)
+        self.assertEqual(report['matched'], 1)
+        self.assertEqual(report['observed_wrong_value']['pairs']['shared_minus_disjoint']['mean_accuracy_delta'], 1)
+        cases['f'*64]['input_match']['prefix_calls'] += 1
+        self.assertEqual(audit_script.input_matched_sources(cases, episodes)['matched'], 0)
     def receipt(self, task='base'):
         controls = {k: 'a'*64 for k in ('policy_hash', 'prefix_hash', 'candidate_hash', 'environment_hash', 'budget_hash')}
         cells = {k: {'executed': True, 'success': k.endswith('rebind'), 'controls': deepcopy(controls),
