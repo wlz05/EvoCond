@@ -307,6 +307,8 @@ class StageTests(unittest.TestCase):
             runtime = Runtime(config, dispatcher, encoder=Encoder(), probe_root=folder,
                 operand_probe=protocol, source_manifest=manifest)
             runtime.engine.witness_pool = deepcopy(pool)
+            banks, _ = evidence.fit_witness_banks(runtime.engine.registry['operands'], pool, runtime.engine.options['limit'])
+            runtime.engine.witness_bank_hashes = {name: canonical_hash(bank) for name, bank in banks.items()}
             runtime.engine.freeze()
             runtime.engine.restore(runtime.engine.state())
             episode = runtime.begin(question, PLAN, split='test')

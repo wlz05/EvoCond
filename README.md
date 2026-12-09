@@ -160,6 +160,31 @@ python -B binding.py witnesses --input "$validation_trace_attempt" \
 
 For each fixed producer pair and consumer slot, both temporary banks receive two successful validation questions. They share one equal-value witness. One bank receives another equal-value witness, and the other receives a separating witness. The replacement is fixed by validation question hash. Both banks use the deployed proposal rules to choose on the same frozen test prefix. The report gives full-split and reviewed-case coverage, correct and wrong choices, abstentions, and families with competing separation directions. A recency baseline chooses the latest of the same two sources without using the witnesses. The diagnostic measures source-choice transfer conditional on the frozen validation evidence. It uses completed executions and runs without loading or updating model weights.
 
+### Train and deploy equal-count witness banks
+
+The `witnesses` suite trains one shared actor per seed from the configured initialization. Both banks use successful training rollouts from this run. The actor trains with common explicit references, and the paired literal proposals stay hidden. At each checkpoint barrier, the two banks share the same explicit links and train on two distinct base questions per eligible source pair. The `alias` bank receives two equal-value witnesses. The `separated` bank substitutes one separating witness for the second equal-value witness. The barrier saves the evidence pool, both bank fingerprints, and the cumulative training rollout and tool counts. Repeated rollouts of the same question contribute at most one witness to a source pair.
+
+```bash
+for stage in configs prepare train; do
+  python -B run.py "$stage" --suite witnesses --seeds 42 --run || break
+done
+```
+
+Use the final scheduled checkpoint from `runs/reproduction/witnesses/witnesses/seed42` for both deployments. With that checkpoint, collect hints-withheld test traces, mine and seal cases, then complete the hints-withheld substitution with `--source-choices`. All test commands use `--split test --allow-test`. These replays establish which slots are sensitive and record the frozen prefixes for comparing the learned banks.
+
+```bash
+for arm in alias separated; do
+  python -B experiment.py evaluate --root "$run_root" --arm teacher --resume "$checkpoint" \
+    --split test --allow-test --operand-probe deployed --source-probe "$cases" \
+    --witness-arm "$arm" --run || break
+done
+python -B binding.py witnessfinal --input "$alias_attempt" --against "$separated_attempt" \
+  --source-replay "$source_replay_attempt" --judge "$test_judge" --checkpoint "$checkpoint" \
+  --output "$final_report" --run
+```
+
+Score the two deployed answer exports as `alias` and `separated` in one test judge manifest. The two arms share the trained checkpoint, semantic tool list, and per-episode tool and generation limits. The report verifies the saved banks and scheduled questions, compares source choices on identical replay prefixes, and reports paired pass@1 on the complete split. It also gives joint choice and task transitions on the independently verified sensitive cases. The two deployed executions can take different paths after receiving their respective hints. Run the same procedure separately for each declared seed. [run.py](run.py) · [experiment.py](experiment.py) · [binding.py](binding.py)
+
 All three selectors receive the same two sources for one consumer slot. Recurrence and EvoCond apply their learned references to that pair. The ToolGraph-style $Q_{\mathrm{llm}}$ adapter reads the predecision history, prior results, tool contracts and the two resolved calls. It gives each call a 0–10 score in both candidate orders. Both passes must prefer the same source by `--score-margin` points (default 1). Ties, small margins and reversals are abstentions. Malformed scores or context overflow are counted separately. The report keeps missed and unaligned replays in the sealed-case denominator. For valid pairs, it reports correct, wrong and abstained choices separately on sensitive and interchangeable cases, plus per-question Recurrence-to-EvoCond transitions, paired accuracy intervals on sensitive cases and scorer cost.
 
 ToolGraph's paper describes catalog probes and a graph-derived action prior. The adapter uses the same neutral tool prior for both candidates since they call the same tool. By default, catalog evidence is the exact field-name relation. Pass `--graph` to add a separately prepared catalog with frozen schema or probe evidence. The JSON object has `format: evocond_toolgraph_catalog_v1` and an `edges` array. Each edge contains `source` and `consumer` tool version hashes, the source JSON Pointer `path`, consumer `argument`, `confidence` in `[0, 1]` and a short `evidence` string. Freeze the catalog and score margin before final test. The scorer input excludes the annotated label, expected result, natural consumer outcome and replay scores. [ToolGraph, §3.3 and §5](https://arxiv.org/html/2611.20569v1)
