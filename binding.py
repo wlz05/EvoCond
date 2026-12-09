@@ -13,6 +13,7 @@ from control.binding import FORMAT
 from control.contracts import publish, relative, strict_json
 from control.evidence import OPERAND_PROBE_MODES, SOURCE_ARMS, SOURCE_PROBE_FORMAT, SOURCE_TRACE_FORMAT, SOURCE_UNSCORED
 from control.evidence import _fields, _pointer, canonical_hash, operand_probe, source_cases, validate_record
+from control.stage import BINDING_MODES
 from control.outcomes import FORMAT as OUTCOME_FORMAT
 from bootstrap import artifact_rows
 from convert import question_hash
@@ -135,7 +136,7 @@ def operand_attempt(folder, mode):
         usage = row.get('operand_usage', {})
         opportunities = row.get('operand_opportunities')
         if (row.get('format') != OUTCOME_FORMAT or row.get('split') != protocol['split']
-                or row.get('operand_probe') != protocol or row.get('variant') not in ('explicit', 'dataflow')
+                or row.get('operand_probe') != protocol or row.get('variant') not in BINDING_MODES
                 or row.get('collection_branch') is not False or not isinstance(usage, dict)
                 or set(usage) != {'offered', 'references', 'matched_hints'}
                 or any(type(count) is not int or count < 0 for count in usage.values())
@@ -213,7 +214,9 @@ def source_pairs(task, trace):
                     item = dict(task_id=task, kind=kind, consumer=dict(producers[last][0], argument=field),
                         consumer_name=consumer['name'], sources=sources, shared_inputs=shared_inputs,
                         decision_prefix_sha256=prefix)
-                    found[kind].append(dict(item, candidate_sha256=canonical_hash(item)))
+                    other = {key: value for key, value in consumer['arguments'].items() if key != field}
+                    found[kind].append(dict(item, candidate_sha256=canonical_hash(item),
+                        other_arguments_sha256=canonical_hash(other)))
     return found
 def mine_sources(folder):
     attempt = operand_attempt(folder, 'withheld')
@@ -269,7 +272,8 @@ def seal_source_cases(packet, gold, truth, *, gold_hash, truth_hash):
         index = review['correct_index']
         cases[task] = dict(consumer=option['consumer'], correct=correct['selector'], decoy=decoy['selector'],
             shared_input=dict(correct=common['paths'][index], decoy=common['paths'][1-index]),
-            oracle=oracle, verified_values=verified)
+            oracle=oracle, verified_values=verified, decision=dict(prefix_sha256=option['decision_prefix_sha256'],
+                other_arguments_sha256=option['other_arguments_sha256']))
         selected[task] = identity
     preparation = {key: packet['controls'][key] for key in ('split', 'checkpoint_sha256', 'dataset_sha256')}
     preparation.update(trace_sha256=packet['trace_sha256'], gold_sha256=gold_hash,
@@ -368,7 +372,8 @@ def source_comparison(folder):
             or set(cases) != {task for task, row in episodes.items() if 'source_substitution' in row}):
         raise ValueError('Source substitution receipts must cover exactly the frozen annotated cases')
     grouped = defaultdict(lambda: dict(status=Counter(), hint=Counter(), scored_hint=Counter(),
-        scored_binding=Counter(), scored=0, replay_calls=0))
+        scored_binding=Counter(), recency=Counter(), sensitive_hint=Counter(), invariant_hint=Counter(),
+        scored=0, replay_calls=0))
     for task, case in cases.items():
         receipt = episodes[task]['source_substitution']
         status = receipt.get('status')
@@ -393,9 +398,17 @@ def source_comparison(folder):
                     or cells[natural]['result_sha256'] != receipt['natural_result_sha256']
                     or cells['correct']['arguments_sha256'] == cells['decoy']['arguments_sha256']):
                 raise ValueError('Scored source pair lacks an aligned control or distinct argument values')
+            if 'decision' in case and case['decision'] != dict(prefix_sha256=receipt.get('decision_prefix_sha256'),
+                    other_arguments_sha256=receipt.get('other_arguments_sha256')):
+                raise ValueError('Scored source pair has drifted from the sealed decision')
+            recency = receipt.get('recency', 'unavailable')
+            if recency not in (*SOURCE_ARMS, 'unavailable') or ('decision' in case and recency == 'unavailable'):
+                raise ValueError('Invalid same-prefix recency comparison')
             group['scored'] += 1
             group['scored_hint'][hint] += 1
             group['scored_binding'][receipt['observed_binding']] += 1
+            group['recency'][recency] += 1
+            group[status+'_hint'][hint] += 1
     return dict(format='evocond_source_comparison_v1', controls=protocol, scheduled=len(cases), groups=dict(grouped))
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)

@@ -147,6 +147,10 @@ def aggregate(path):
             weights = {name: (*coefficients, 0) for name, coefficients in weights.items()}
             weights['literal_bootstrap_vs_explicit'] = (0, 0, 1, -1)
             weights['explicit_vs_references'] = (0, -1, 0, 1)
+        if 'recurrence' in output:
+            weights = {name: (*coefficients, 0) for name, coefficients in weights.items()}
+            weights['separation_vs_recurrence'] = tuple(int(cell == 'dataflow') for cell in cells)+(-1,)
+            cells += ('recurrence',)
         for baseline in ('searl', 'pace'):
             if baseline in output:
                 weights = {name: (*coefficients, 0) for name, coefficients in weights.items()}

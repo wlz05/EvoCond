@@ -359,7 +359,7 @@ SOURCE_PROBE_FORMAT = 'evocond_source_probe_v1'
 SOURCE_TRACE_FORMAT = 'evocond_source_trace_v1'
 SOURCE_ARMS = ('correct', 'decoy')
 SOURCE_UNSCORED = ('consumer_not_reached', 'natural_call_failed', 'decision_not_observed', 'source_not_observed',
-    'shared_input_mismatch', 'reviewed_values_changed',
+    'shared_input_mismatch', 'reviewed_values_changed', 'decision_changed',
     'type_mismatch', 'equal_values', 'natural_argument_unmatched', 'schema_rejected',
     'replay_failed', 'natural_replay_changed', 'correct_oracle_failed')
 def operand_probe(value):
@@ -405,7 +405,7 @@ def source_cases(value):
             raise ValueError('Invalid source preparation or holdout provenance')
     for task, case in value['cases'].items():
         if (not isinstance(task, str) or VERSION.fullmatch(task) is None or not isinstance(case, dict)
-                or set(case)-{'verified_values'} != {'consumer', 'correct', 'decoy', 'shared_input', 'oracle'}):
+                or set(case)-{'verified_values', 'decision'} != {'consumer', 'correct', 'decoy', 'shared_input', 'oracle'}):
             raise ValueError('Invalid source probe question or case fields')
         target = case['consumer']
         if (not selector(target, 'argument') or not isinstance(target['argument'], str)
@@ -425,6 +425,11 @@ def source_cases(value):
                     or any(not isinstance(item, str) or VERSION.fullmatch(item) is None for item in verified.values())
                     or verified['correct'] == verified['decoy']):
                 raise ValueError('Prepared cases require distinct verified source hashes and a shared input hash')
+        if 'decision' in case:
+            decision = case['decision']
+            if (not isinstance(decision, dict) or set(decision) != {'prefix_sha256', 'other_arguments_sha256'}
+                    or any(not isinstance(item, str) or VERSION.fullmatch(item) is None for item in decision.values())):
+                raise ValueError('Invalid sealed source decision')
         oracle = case['oracle']
         if not isinstance(oracle, dict) or set(oracle) != {'path', 'equals'} or not pointer(oracle['path']):
             raise ValueError('A source case needs an independently specified consumer-result oracle')
@@ -477,6 +482,14 @@ def source_anchor(case, call, ledger, registry, hints, *, frontier):
     verified = case.get('verified_values')
     if verified is not None and verified != dict(value_hashes, shared_input=common.get('shared_input_sha256')):
         return dict(common, status='reviewed_values_changed')
+    arguments = call['arguments']
+    untouched = {key: value for key, value in arguments.items() if key != field}
+    common['other_arguments_sha256'] = canonical_hash(untouched)
+    if 'decision' in case and case['decision'] != dict(prefix_sha256=common['decision_prefix_sha256'],
+            other_arguments_sha256=common['other_arguments_sha256']):
+        return dict(common, status='decision_changed')
+    positions = {row['call_id']: index for index, row in enumerate(prior)}
+    common['recency'] = max(SOURCE_ARMS, key=lambda arm: positions[sources[arm]['call_id']])
     hint = next((item for item in hints if item['tool'] == call['name'] and item['argument'] == field), None)
     common['hint'] = (next((arm for arm in SOURCE_ARMS if refs[arm] == hint['value'][REFERENCE]), 'other')
         if hint is not None else 'absent')
@@ -490,7 +503,6 @@ def source_anchor(case, call, ledger, registry, hints, *, frontier):
         return dict(common, status='type_mismatch')
     if value_hashes['correct'] == value_hashes['decoy']:
         return dict(common, status='equal_values')
-    arguments = call['arguments']
     observed = canonical_hash(arguments[field]) if field in arguments else None
     natural = next((arm for arm in SOURCE_ARMS if value_hashes[arm] == observed), None)
     if natural is None:
@@ -498,7 +510,6 @@ def source_anchor(case, call, ledger, registry, hints, *, frontier):
     spec = registry['semantic'].get(version)
     if spec is None:
         raise ValueError('Source probe consumer version is missing from the private registry')
-    untouched = {key: value for key, value in arguments.items() if key != field}
     prepared = {}
     try:
         for arm in SOURCE_ARMS:
@@ -508,8 +519,7 @@ def source_anchor(case, call, ledger, registry, hints, *, frontier):
             validate_arguments(spec['code'], spec['name'], prepared[arm])
     except (ValueError, TypeError, SyntaxError, RecursionError):
         return dict(common, status='schema_rejected')
-    receipt = dict(common, status='ready', natural_source_value=natural,
-        other_arguments_sha256=canonical_hash(untouched), natural_result_sha256=call['result_sha256'])
+    receipt = dict(common, status='ready', natural_source_value=natural, natural_result_sha256=call['result_sha256'])
     return dict(receipt, replay=dict(spec=deepcopy(spec), arguments=prepared))
 def replay_source(anchor, oracle, backend, *, task):
     'Replay both validated calls on fresh isolated executions and score the consumer.'

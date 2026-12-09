@@ -92,7 +92,8 @@ class StudyTests(unittest.TestCase):
 
     def test_dataflow_suite_holds_actor_budget_and_reference_interface_constant(self):
         values = study.matrix(self.config(), 'dataflow', [42])
-        expected = {'evocond': 'full', 'references': 'references', 'explicit': 'explicit', 'dataflow': 'dataflow'}
+        expected = {'evocond': 'full', 'references': 'references', 'explicit': 'explicit',
+            'recurrence': 'recurrence', 'dataflow': 'dataflow'}
         jobs = study.inventory(values)['jobs']
         self.assertEqual(len({row['shared_inputs'] for row in jobs.values()}), 1)
         for baseline, cadence in (('searl', 1), ('pace', 2)):

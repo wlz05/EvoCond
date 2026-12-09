@@ -421,7 +421,7 @@ def operand_protocol(frozen, current, split, mode, resume, environment_hash, sou
     from control.stage import BINDING_MODES
     config = frozen['config']
     if (config.get('contextual') or {}).get('variant') not in BINDING_MODES:
-        raise ValueError('Operand probes require an explicit or dataflow checkpoint')
+        raise ValueError('Operand probes require an explicit, recurrence or dataflow checkpoint')
     protocol = dict(format=OPERAND_PROBE_FORMAT, mode=mode, split=split,
         checkpoint_sha256=file_digest(Path(resume)/'checkpoint.json'),
         dataset_sha256=file_digest(Path(config['datasets'][split])),
@@ -660,7 +660,7 @@ def main():
     if args.operand_probe:
         from control.stage import BINDING_MODES
         if (frozen['config'].get('contextual') or {}).get('variant') not in BINDING_MODES:
-            parser.error('--operand-probe requires an explicit or dataflow checkpoint')
+            parser.error('--operand-probe requires an explicit, recurrence or dataflow checkpoint')
     if args.source_probe:
         source_manifest = source_cases(read(relative(workspace, args.source_probe)))
         dataset = Path(frozen['config']['datasets'][args.split])

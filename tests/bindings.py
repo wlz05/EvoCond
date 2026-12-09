@@ -256,6 +256,13 @@ class DiagnosticTests(unittest.TestCase):
         consumer = call_record('three', 'track', 'd'*64, True, {'order': 'right'}, {'status': 'delivered'})
         replay = source_anchor(receipt['cases'][task], consumer, producers, {}, [], frontier=2)
         self.assertEqual(replay['status'], 'reviewed_values_changed')
+        producers = [
+            call_record('one', 'lookup', 'a'*64, True, {'a_limit': 1, 'customer': 'acct'}, {'id': 'right'}),
+            call_record('two', 'profile', 'b'*64, True, {'a_limit': 1, 'owner': 'acct'}, {'id': 'wrong', 'echo': 'right'}),
+        ]
+        changed = call_record('four', 'track', 'd'*64, True, {'order': 'right', 'other': 5}, {'status': 'delivered'})
+        replay = source_anchor(receipt['cases'][task], changed, producers, {}, [], frontier=2)
+        self.assertEqual(replay['status'], 'decision_changed')
         for identity, index in ((option['candidate_sha256'], 1), (equal['candidate_sha256'], 0)):
             with self.subTest(index=index), self.assertRaises(ValueError):
                 audit_script.seal_source_cases(packet, dict(reviews={identity: dict(review, correct_index=index)}),

@@ -13,7 +13,7 @@ SUITES = {
     'main': ('searl', 'pace', 'evocond'),
     'ablation': ('evocond', 'semantic', 'pooled', 'global', 'identity', 'fixed', 'raw'),
     'statistics': ('evocond', 'simple', 'bernstein'),
-    'dataflow': ('searl', 'pace', 'evocond', 'references', 'explicit', 'dataflow'),
+    'dataflow': ('searl', 'pace', 'evocond', 'references', 'explicit', 'recurrence', 'dataflow'),
 }
 CHANGES = {
     'evocond': {}, 'semantic': {'variant': 'semantic', 'fixed_alpha': 0.0},
@@ -21,7 +21,8 @@ CHANGES = {
     'global': {'variant': 'global'}, 'identity': {'variant': 'noidentity'},
     'fixed': {'fixed_alpha': 0.5}, 'raw': {'variant': 'raw'},
     'simple': {'variant': 'simple'}, 'bernstein': {'confidence_method': 'bernstein'},
-    'references': {'variant': 'references'}, 'explicit': {'variant': 'explicit'}, 'dataflow': {'variant': 'dataflow'},
+    'references': {'variant': 'references'}, 'explicit': {'variant': 'explicit'},
+    'recurrence': {'variant': 'recurrence'}, 'dataflow': {'variant': 'dataflow'},
 }
 
 def actor(config):
