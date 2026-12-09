@@ -636,6 +636,8 @@ class Runtime:
                        if row['changed'] and row['executed']})
     def check(self, identity, name, arguments, schemas):
         context = self.active_context(identity)
+        if self.engine is not None and self.engine.witness_study and context.get('witness_calls', 0) >= self.engine.options['horizon_steps']-1:
+            return dict(decision='conflict', blocked=True, reason='witness_study_tool_budget_exhausted')
         budget = (self.operand_probe or {}).get('source_lookup_budget')
         if budget is not None and context.get('source_lookup_tool_calls', 0) >= budget:
             context['source_lookup_budget_blocks'] = context.get('source_lookup_budget_blocks', 0)+1
@@ -701,6 +703,8 @@ class Runtime:
             invocation = dict(name=name, tool_version=version, success=success, subtask=subtask,
                 relation_context=deepcopy(context.get('relation_context')))
             updates.update(plan=plan, invocations=context['invocations']+[invocation], calls=context['calls']+[record])
+            if self.engine is not None and self.engine.witness_study:
+                updates['witness_calls'] = context.get('witness_calls', 0)+1
             lookup_mode = (self.operand_probe or {}).get('source_lookup')
             if lookup_mode:
                 updates['source_lookup_tool_calls'] = context.get('source_lookup_tool_calls', 0)+1

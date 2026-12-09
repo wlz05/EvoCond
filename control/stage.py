@@ -12,7 +12,7 @@ from control import bandit, drift, dynamic, evidence, fatigue, mixing as fusion,
 from control.context import embedding
 from control.context import visible
 FORMAT = 'evocond_contextual_stage_v6'
-BINDING_MODES = ('explicit', 'recurrence', 'dataflow')
+BINDING_MODES = ('explicit', 'recurrence', 'dataflow', 'witnesses')
 OPERAND_MODES = ('references', *BINDING_MODES)
 DEFAULTS = dict(recall=12, top_k=3, neighbors=8, horizon=128, limit=64, bandwidth=1.0, decay=1.0,
                 shrinkage=1.0, epsilon=.2, rollouts=8, seed=42, variant='full', horizon_steps=7,
@@ -73,13 +73,14 @@ class Engine:
         self.options = settings(runtime.config['contextual'])
         self.operand_mode = self.options['variant'] in OPERAND_MODES
         self.operand_memory = self.options['variant'] in BINDING_MODES
-        self.operand_inference = self.options['variant'] in ('recurrence', 'dataflow')
+        self.operand_inference = self.options['variant'] in ('recurrence', 'dataflow', 'witnesses')
+        self.witness_study = self.options['variant'] == 'witnesses'
         self.encoder, self.encoder_id = runtime.encoder, runtime.config['encoder_id']
         self.phase, self.groups, self.logs = 0, {}, []
         registry = identity.attach(runtime.dispatcher.registry)
         registry.setdefault('relations', relations.new(**{key: self.options[key] for key in ('horizon', 'limit', 'bandwidth', 'decay', 'shrinkage')}))
         if self.operand_memory and 'operands' not in registry:
-            contrast = self.options['variant'] == 'dataflow'
+            contrast = self.options['variant'] in ('dataflow', 'witnesses')
             registry['operands'] = evidence.new_operands(contrast=contrast)
             if contrast:
                 registry['operand_recurrence'] = evidence.new_operands()
@@ -98,6 +99,7 @@ class Engine:
         self.pending_registry = None
         self.operand_window = (set(), {})
         self.recurrence_window = {}
+        self.witness_pool = {}
         self.actor = runtime.policy_hash
         self.freeze()
     def freeze(self):
@@ -105,9 +107,10 @@ class Engine:
         # Eq. (19): b_e binds adoption credit to actor, bank and read geometry.
         self.bottom = dynamic.digest(dict(actor=self.actor, encoder=self.encoder_id, adoption_protocol=bandit.PROTOCOL, registry=dynamic.digest(self.registry),
             alignment=dynamic.digest(self.alignment), whole=dynamic.digest(self.whole), metric=dynamic.digest(self.metric), options=self.options))
+        witness_identity = {'witness_sha256': dynamic.digest(self.witness_pool)} if self.witness_study else {}
         self.snapshot = dynamic.digest(dict(format=FORMAT, phase=self.phase, actor=self.actor, encoder=self.encoder_id, adoption_protocol=bandit.PROTOCOL,
             registry=dynamic.digest(self.registry), alignment=dynamic.digest(self.alignment), whole=dynamic.digest(self.whole), metric=dynamic.digest(self.metric),
-            teacher=dynamic.digest(self.teacher), teacher_bottom=self.teacher_bottom, options=self.options))
+            teacher=dynamic.digest(self.teacher), teacher_bottom=self.teacher_bottom, options=self.options, **witness_identity))
     def deployed_teacher(self):
         # Eqs. (18)-(19): a changed execution basis starts from semantic adoption.
         return self.teacher if self.teacher is not None and self.teacher_bottom == self.bottom else None
@@ -460,7 +463,8 @@ class Engine:
         if self.operand_inference and self.pending_registry is None:
             witnesses = evidence.operand_witnesses(registry['operands'])
         contrast = self.operand_memory and registry['operands']['format'] == evidence.CONTRAST_BINDINGS
-        recurrence = contrast and 'operand_recurrence' in registry
+        recurrence = contrast and 'operand_recurrence' in registry and not self.witness_study
+        pool = deepcopy(self.witness_pool) if self.witness_study else None
         shadow = (evidence.operand_witnesses(registry['operand_recurrence']) if self.pending_registry is None
             else dict(self.recurrence_window)) if recurrence else {}
         for base, rows in sorted(groups.items()):
@@ -485,8 +489,11 @@ class Engine:
                                 row['dispatcher'].registry['semantic'], infer=self.operand_inference,
                                 frontiers=row['operand_frontiers'] if contrast else None, recurrence=repeated)
                             explicit.update(links)
-                            collect = evidence.collect_contrasts if contrast else evidence.collect_operands
-                            collect(witnesses, candidates, base)
+                            if self.witness_study:
+                                evidence.record_witnesses(pool, candidates, base)
+                            else:
+                                collect = evidence.collect_contrasts if contrast else evidence.collect_operands
+                                collect(witnesses, candidates, base)
                             if recurrence:
                                 evidence.collect_operands(shadow, sorted(repeated), base)
                 continue
@@ -575,6 +582,9 @@ class Engine:
                 offered=sum(row['operand_counts']['offered'] for row in training),
                 references=sum(row['operand_counts']['references'] for row in training),
                 matched_hints=sum(row['operand_counts']['matched_hints'] for row in training), **operand_report)
+        if self.witness_study:
+            report['witness_training'] = dict(pool_sha256=dynamic.digest(pool), retained_families=len(pool),
+                actor_rollouts=len(training), executed_calls=sum(row.get('witness_calls', 0) for row in training))
         if self.operand_inference:
             report['operand_policy'] = dict(
                 show_proposal_questions=sum(rows[0]['operand_policy']['show_proposals'] for rows in groups.values()),
@@ -597,6 +607,8 @@ class Engine:
             self.pending_registry = registry
             self.operand_window = (explicit, witnesses)
             self.recurrence_window = shadow
+        if self.witness_study:
+            self.witness_pool = pool
         self.metric, self.teacher, self.alignment = next_metric, next_teacher, next_alignment
         self.teacher_bottom = next_teacher_bottom
         self.whole = next_whole
@@ -608,10 +620,11 @@ class Engine:
     def state(self):
         if self.pending_registry is not None:
             raise ValueError('Checkpoint only at the paired actor/memory window barrier')
+        witnesses = {'witness_pool': deepcopy(self.witness_pool)} if self.witness_study else {}
         return dict(format=FORMAT, phase=self.phase, snapshot=self.snapshot, actor=self.actor, encoder_id=self.encoder_id, adoption_protocol=bandit.PROTOCOL,
             options=deepcopy(self.options), registry_hash=dynamic.digest(self.registry), alignment=deepcopy(self.alignment), whole=deepcopy(self.whole), metric=deepcopy(self.metric),
             teacher=deepcopy(self.teacher), teacher_bottom=self.teacher_bottom,
-            used_holdout=deepcopy(self.used_holdout), actor_updates=deepcopy(self.actor_updates))
+            used_holdout=deepcopy(self.used_holdout), actor_updates=deepcopy(self.actor_updates), **witnesses)
     def schedule(self):
         return dict(contextual=True, actor_update_ready=self.pending_registry is None, measure_actor_drift=not self.operand_mode,
             phase=self.phase, frozen_batches=windows.width(self.phase, self.runtime.config.get('epoch_batches'), self.options['frozen_batches']), actor=self.actor,
@@ -638,10 +651,14 @@ class Engine:
             raise ValueError('Malformed teacher deployment binding')
         if not windows.barrier(state['phase'], self.runtime.config.get('epoch_batches'), self.options['frozen_batches']):
             raise ValueError('Contextual checkpoint is not at an actor-memory barrier')
+        witness_identity = {}
+        if self.witness_study:
+            evidence.validate_witness_pool(state.get('witness_pool'))
+            witness_identity['witness_sha256'] = dynamic.digest(state['witness_pool'])
         expected = dynamic.digest(dict(format=FORMAT, phase=state['phase'], actor=state['actor'], encoder=self.encoder_id,
             adoption_protocol=bandit.PROTOCOL, registry=state['registry_hash'], alignment=dynamic.digest(state['alignment']),
             whole=dynamic.digest(state.get('whole')), metric=dynamic.digest(state['metric']),
-            teacher=dynamic.digest(state['teacher']), teacher_bottom=binding, options=self.options))
+            teacher=dynamic.digest(state['teacher']), teacher_bottom=binding, options=self.options, **witness_identity))
         if expected != state['snapshot']:
             raise ValueError('Inconsistent frozen contextual checkpoint')
         if not isinstance(state.get('used_holdout'), list) or any(not isinstance(item, list) or len(item) != 2 or any(not isinstance(value, str) or not value for value in item) for item in state['used_holdout']):
@@ -659,6 +676,7 @@ class Engine:
         self.pending_registry = None
         self.operand_window = (set(), {})
         self.recurrence_window = {}
+        self.witness_pool = deepcopy(state['witness_pool']) if self.witness_study else {}
         self.groups, self.logs = {}, []
         self.freeze()
         if self.snapshot != state['snapshot']:

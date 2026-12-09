@@ -365,6 +365,83 @@ OPERAND_PROBE_MODES = ('withheld', 'confirmed', 'deployed')
 SOURCE_LOOKUP_MODES = ('control', 'reminder', 'route', 'guided')
 SOURCE_LOOKUP_RESULTS = ('correct', 'wrong', 'other', 'not_reached', 'decision_changed', 'revised')
 SOURCE_LOOKUP_ORACLES = ('passed', 'failed', 'execution_failed', 'unavailable', 'unscored')
+WITNESS_ARMS = ('alias', 'separated')
+WITNESS_FAMILY_LIMIT = 2048
+WITNESS_QUESTION_LIMIT = 64
+def witness_selection(readings):
+    aliases, separated = [], []
+    for task, values in sorted(readings.items()):
+        if values == {None}:
+            aliases.append(task)
+        elif len(values) == 1 and None not in values:
+            separated.append((task, next(iter(values))))
+    if len(aliases) < 2 or not separated:
+        return None
+    replacement, winner = separated[0]
+    return winner, dict(common=aliases[0], repeat=aliases[1], separating=replacement,
+        alias_questions=len(aliases), separating_questions=len(separated),
+        mixed_questions=sum(len(values) > 1 for values in readings.values()),
+        competing_directions=len({source for _, source in separated}) > 1)
+def witness_pair(family, winner, sample):
+    target, path, slot, left, right = family
+    links = [(target, source, path, slot, rival) for source, rival in ((left, right), (right, left))]
+    common = [(link, 'alias') for link in links]
+    separating = [(link, 'separated') for link in links if link[1] == winner]
+    return {'alias': [(sample['common'], common), (sample['repeat'], common)],
+        'separated': [(sample['common'], common), (sample['separating'], separating)]}
+def record_witnesses(pool, candidates, base):
+    # Cap by stable keys so a dropped question cannot reappear with incomplete readings.
+    for (target, source, path, slot, rival), state in candidates:
+        family = [target, path, slot, *sorted((source, rival))]
+        key = canonical_hash(family)
+        if key not in pool and len(pool) >= WITNESS_FAMILY_LIMIT:
+            last = max(pool)
+            if key >= last:
+                continue
+            del pool[last]
+        readings = pool.setdefault(key, dict(family=family, questions={}))['questions']
+        if base not in readings and len(readings) >= WITNESS_QUESTION_LIMIT:
+            last = max(readings)
+            if base >= last:
+                continue
+            del readings[last]
+        value = '' if state == 'alias' else source
+        readings[base] = sorted({*readings.get(base, ()), value})
+def validate_witness_pool(pool):
+    if not isinstance(pool, dict) or len(pool) > WITNESS_FAMILY_LIMIT:
+        raise ValueError('Invalid bounded witness pool')
+    for key, row in pool.items():
+        if not isinstance(row, dict) or set(row) != {'family', 'questions'}:
+            raise ValueError('Invalid witness family record')
+        family, questions = row['family'], row['questions']
+        if (not isinstance(family, list) or len(family) != 5 or any(not isinstance(item, str) for item in family)
+                or canonical_hash(family) != key or any(VERSION.fullmatch(family[i]) is None for i in (0, 3, 4))
+                or family[3] >= family[4] or len(family[1]) > 1024 or family[1] and not family[1].startswith('/')
+                or re.search(r'~(?![01])', family[1]) or not family[2].isidentifier() or len(family[2]) > 128
+                or not isinstance(questions, dict) or not 1 <= len(questions) <= WITNESS_QUESTION_LIMIT):
+            raise ValueError('Invalid witness family or retained questions')
+        for base, readings in questions.items():
+            if (not isinstance(base, str) or VERSION.fullmatch(base) is None or not isinstance(readings, list)
+                    or not readings or any(value not in ('', family[3], family[4]) for value in readings)
+                    or readings != sorted(set(readings))):
+                raise ValueError('Invalid per-question witness readings')
+def fit_witness_banks(memory, pool, limit):
+    windows = {arm: {} for arm in WITNESS_ARMS}
+    matched, conflicts = 0, 0
+    for _, row in sorted(pool.items()):
+        readings = {task: {value or None for value in values} for task, values in row['questions'].items()}
+        selected = witness_selection(readings)
+        if selected is None:
+            continue
+        matched += 1
+        winner, sample = selected
+        conflicts += sample['competing_directions']
+        for arm, pair in witness_pair(row['family'], winner, sample).items():
+            for base, candidates in pair:
+                collect_contrasts(windows[arm], candidates, base)
+    banks = {arm: publish_operands(memory, set(), window, limit)[0] for arm, window in windows.items()}
+    return banks, dict(retained_families=len(pool), matched_families=matched, conflicting_families=conflicts,
+        witnesses_per_family=2, published_proposals={arm: sum(map(len, bank['proposals'].values())) for arm, bank in banks.items()})
 SOURCE_PROBE_FORMAT = 'evocond_source_probe_v1'
 SOURCE_TRACE_FORMAT = 'evocond_source_trace_v1'
 SOURCE_ARMS = ('correct', 'decoy')

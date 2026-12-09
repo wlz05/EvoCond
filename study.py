@@ -14,6 +14,7 @@ SUITES = {
     'ablation': ('evocond', 'semantic', 'pooled', 'global', 'identity', 'fixed', 'raw'),
     'statistics': ('evocond', 'simple', 'bernstein'),
     'dataflow': ('searl', 'pace', 'evocond', 'references', 'explicit', 'recurrence', 'dataflow'),
+    'witnesses': ('witnesses',),
 }
 CHANGES = {
     'evocond': {}, 'semantic': {'variant': 'semantic', 'fixed_alpha': 0.0},
@@ -23,6 +24,7 @@ CHANGES = {
     'simple': {'variant': 'simple'}, 'bernstein': {'confidence_method': 'bernstein'},
     'references': {'variant': 'references'}, 'explicit': {'variant': 'explicit'},
     'recurrence': {'variant': 'recurrence'}, 'dataflow': {'variant': 'dataflow'},
+    'witnesses': {'variant': 'witnesses'},
 }
 
 def actor(config):
