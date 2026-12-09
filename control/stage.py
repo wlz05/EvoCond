@@ -78,8 +78,11 @@ class Engine:
         self.phase, self.groups, self.logs = 0, {}, []
         registry = identity.attach(runtime.dispatcher.registry)
         registry.setdefault('relations', relations.new(**{key: self.options[key] for key in ('horizon', 'limit', 'bandwidth', 'decay', 'shrinkage')}))
-        if self.operand_memory:
-            registry.setdefault('operands', evidence.new_operands(contrast=self.options['variant'] == 'dataflow'))
+        if self.operand_memory and 'operands' not in registry:
+            contrast = self.options['variant'] == 'dataflow'
+            registry['operands'] = evidence.new_operands(contrast=contrast)
+            if contrast:
+                registry['operand_recurrence'] = evidence.new_operands()
         runtime.dispatcher.replace_registry(registry, expected_sha256=dynamic.digest(runtime.dispatcher.registry))
         self.alignment = identity.initialize(registry, self.encoder, self.encoder_id)
         if self.operand_mode or self.options['variant'] in ('simple', 'noidentity'):
@@ -94,6 +97,7 @@ class Engine:
         self.used_holdout = []
         self.pending_registry = None
         self.operand_window = (set(), {})
+        self.recurrence_window = {}
         self.actor = runtime.policy_hash
         self.freeze()
     def freeze(self):
@@ -326,6 +330,8 @@ class Engine:
                 if operand_probe['mode'] == 'withheld':
                     if context['task_id'] in self.runtime.source_cases:
                         context['source_shadow'] = (turn, len(context['calls']), deepcopy(hints))
+                        if operand_probe.get('source_choices'):
+                            context['source_choice_history'] = deepcopy(context['history'])
                     hints = []
                 elif operand_probe['mode'] == 'confirmed':
                     hints = [hint for hint in hints if hint.get('status') != 'proposed']
@@ -418,6 +424,9 @@ class Engine:
         if self.operand_inference and self.pending_registry is None:
             witnesses = evidence.operand_witnesses(registry['operands'])
         contrast = self.operand_memory and registry['operands']['format'] == evidence.CONTRAST_BINDINGS
+        recurrence = contrast and 'operand_recurrence' in registry
+        shadow = (evidence.operand_witnesses(registry['operand_recurrence']) if self.pending_registry is None
+            else dict(self.recurrence_window)) if recurrence else {}
         for base, rows in sorted(groups.items()):
             for row in sorted(rows, key=lambda row: row['ordinal']):
                 private = row['dispatcher'].registry
@@ -435,12 +444,15 @@ class Engine:
                 if self.operand_memory:
                     for row in rows:
                         if row['terminal_success'] and (not self.operand_inference or row['operand_policy']['allow_write']):
+                            repeated = set() if recurrence else None
                             links, candidates = evidence.operand_observations(row['calls'],
                                 row['dispatcher'].registry['semantic'], infer=self.operand_inference,
-                                frontiers=row['operand_frontiers'] if contrast else None)
+                                frontiers=row['operand_frontiers'] if contrast else None, recurrence=repeated)
                             explicit.update(links)
                             collect = evidence.collect_contrasts if contrast else evidence.collect_operands
                             collect(witnesses, candidates, base)
+                            if recurrence:
+                                evidence.collect_operands(shadow, sorted(repeated), base)
                 continue
             events = [deepcopy(event) for row in rows for event in row['pending_relations']]
             store = identity.catalogue(registry)
@@ -462,6 +474,9 @@ class Engine:
         if boundary and self.operand_memory:
             registry['operands'], operand_report = evidence.publish_operands(registry['operands'], explicit,
                 witnesses, self.options['limit'])
+            if recurrence:
+                registry['operand_recurrence'], operand_report['recurrence_shadow'] = evidence.publish_operands(
+                    registry['operand_recurrence'], explicit, shadow, self.options['limit'])
         labels = [row for row in self.logs if row['snapshot'] == self.snapshot]
         report = dict(format=FORMAT, phase=self.phase, snapshot=self.snapshot, base_questions=len(groups), adoption_protocol=bandit.PROTOCOL,
             original_rollouts=len(training), interventions=sum(row['interventions'] for row in labels), base_observations=len(labels), extra_rollouts=0,
@@ -541,9 +556,11 @@ class Engine:
             self.runtime.dispatcher.replace_registry(registry, expected_sha256=expected)
             self.pending_registry = None
             self.operand_window = (set(), {})
+            self.recurrence_window = {}
         else:
             self.pending_registry = registry
             self.operand_window = (explicit, witnesses)
+            self.recurrence_window = shadow
         self.metric, self.teacher, self.alignment = next_metric, next_teacher, next_alignment
         self.teacher_bottom = next_teacher_bottom
         self.whole = next_whole
@@ -605,6 +622,7 @@ class Engine:
         self.actor_updates = deepcopy(state['actor_updates'])
         self.pending_registry = None
         self.operand_window = (set(), {})
+        self.recurrence_window = {}
         self.groups, self.logs = {}, []
         self.freeze()
         if self.snapshot != state['snapshot']:

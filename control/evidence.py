@@ -170,13 +170,7 @@ def _contrast_sources(ledger, tools, frontier):
             outputs.setdefault(path, {}).setdefault(version, []).append(
                 (_pointer(call['result'], path), value_hash, value_hash in inputs))
     return outputs
-def _contrasts(ledger, tools, frontiers, index, target, schema, referenced):
-    if index not in frontiers:
-        return
-    frontier = frontiers[index]
-    if type(frontier) is not int or not 0 <= frontier <= index:
-        raise ValueError('Invalid operand decision frontier')
-    outputs = _contrast_sources(ledger, tools, frontier)
+def _contrasts(outputs, target, schema, referenced):
     for field in schema['required']:
         value = target['arguments'].get(field)
         contract = schema['properties'][field]
@@ -194,7 +188,19 @@ def _contrasts(ledger, tools, frontiers, index, target, schema, referenced):
                     if rival != source:
                         key = (target['tool_version'], source, path, field, rival)
                         yield key, 'alias' if other == actual else 'separated'
-def operand_observations(ledger, tools, *, infer=False, frontiers=None):
+def _literal_links(target, schema, referenced, available):
+    for field in schema['required']:
+        value = target['arguments'].get(field)
+        if len(field) > 128 or '/'+_escape(field) in referenced or not _literal(value):
+            continue
+        if not _fits(value, schema['properties'][field]):
+            continue
+        value_hash = canonical_hash(value)
+        sources = available.get(value_hash, ())
+        if len(sources) == 1 and None not in sources:
+            source, path = next(iter(sources))
+            yield (target['tool_version'], source, path, field), value_hash
+def operand_observations(ledger, tools, *, infer=False, frontiers=None, recurrence=None):
     'Read explicit transfers and unique literal candidates from a successful episode.'
     known, contracts, links = {}, {}, set()
     available, candidates = {}, set()
@@ -219,20 +225,21 @@ def operand_observations(ledger, tools, *, infer=False, frontiers=None):
                 if (source['tool_version'] in tools and field in schema['required']
                         and len(field) <= 128 and _fits(value, schema['properties'][field])):
                     links.add((version, source['tool_version'], binding['source_path'], field))
-            if frontiers is not None:
-                candidates.update(_contrasts(ledger, tools, frontiers, index, target, schema, referenced))
-            elif infer:
-                for field in schema['required']:
-                    value = target['arguments'].get(field)
-                    if len(field) > 128 or '/'+_escape(field) in referenced or not _literal(value):
-                        continue
-                    if not _fits(value, schema['properties'][field]):
-                        continue
-                    value_hash = canonical_hash(value)
-                    sources = available.get(value_hash, ())
-                    if len(sources) == 1 and None not in sources:
-                        source, path = next(iter(sources))
-                        candidates.add(((version, source, path, field), value_hash))
+            if frontiers is not None and index in frontiers:
+                frontier = frontiers[index]
+                if type(frontier) is not int or not 0 <= frontier <= index:
+                    raise ValueError('Invalid operand decision frontier')
+                outputs = _contrast_sources(ledger, tools, frontier)
+                candidates.update(_contrasts(outputs, target, schema, referenced))
+                if recurrence is not None:
+                    literals = {}
+                    for path, sources in outputs.items():
+                        for producer, items in sources.items():
+                            for _, digest, echo in items:
+                                literals.setdefault(digest, set()).add(None if echo else (producer, path))
+                    recurrence.update(_literal_links(target, schema, referenced, literals))
+            elif infer and frontiers is None:
+                candidates.update(_literal_links(target, schema, referenced, available))
         known[target['call_id']] = target
         if infer and frontiers is None and target['success'] and target['result_available'] and version in tools:
             inputs = {value for _, value in _fields(target['arguments'], arrays=True)}
@@ -374,6 +381,10 @@ def operand_probe(value):
         if value.get('mode') != 'withheld':
             raise ValueError('Source substitution uses the hints-withheld trajectory')
         controls += ('source_cases_sha256',)
+    if isinstance(value, dict) and 'source_choices' in value:
+        if value['source_choices'] is not True or 'source_cases_sha256' not in controls:
+            raise ValueError('Source choice capture requires a sealed source substitution attempt')
+        fields.add('source_choices')
     if (not isinstance(value, dict) or set(value) != fields.union(controls)
             or value['format'] != OPERAND_PROBE_FORMAT or value['mode'] not in OPERAND_PROBE_MODES
             or value['split'] not in ('validation', 'test')
@@ -435,7 +446,27 @@ def source_cases(value):
             raise ValueError('A source case needs an independently specified consumer-result oracle')
         _json(oracle['equals'])
     return deepcopy(value)
-def source_anchor(case, call, ledger, registry, hints, *, frontier):
+def _choice_packet(call, prior, field, sources, refs, arguments, registry, history):
+    'Keep the selector input separate from annotation and replay outcomes.'
+    tools = registry['semantic']
+    consumer = call['tool_version']
+    order = sorted(sources, key=lambda key: (sources[key]['tool_version'], refs[key]['call_id'], refs[key]['path']))
+    candidates = [dict(source=refs[key], version=sources[key]['tool_version'], arguments=arguments[key]) for key in order]
+    catalog = {version: {key: tools[version][key] for key in ('name', 'description', 'returns')}
+        for version in sorted({consumer, *(item['version'] for item in candidates)})}
+    catalog[consumer]['parameters'] = function_schema(tools[consumer]['code'], tools[consumer]['name'])
+    data = dict(history=history, prefix=[{key: row[key] for key in ('call_id', 'name', 'tool_version',
+        'success', 'arguments', 'result', 'result_available')} for row in prior], catalog=catalog,
+        consumer=consumer, consumer_name=call['name'], slot=field, candidates=candidates)
+    votes = {}
+    schemas = [dict(name=call['name'], tool_version=consumer)]
+    locations = {(ref['call_id'], ref['path']) for ref in refs.values()}
+    for arm, memory in (('recurrence', 'operand_recurrence'), ('evocond', 'operands')):
+        hints = operands(registry[memory], tools, schemas, prior, allow_proposals=True, slot=field, locations=locations)
+        reference = hints[0]['value'][REFERENCE] if hints else None
+        votes[arm] = next((index for index, candidate in enumerate(candidates) if candidate['source'] == reference), None)
+    return dict(data=data, sha256=canonical_hash(data), votes=votes)
+def source_anchor(case, call, ledger, registry, hints, *, frontier, choice_state=None):
     'Capture a single realized consumer call and its prior state.'
     target = case['consumer']
     version, field = target['tool_version'], target['argument']
@@ -520,6 +551,10 @@ def source_anchor(case, call, ledger, registry, hints, *, frontier):
     except (ValueError, TypeError, SyntaxError, RecursionError):
         return dict(common, status='schema_rejected')
     receipt = dict(common, status='ready', natural_source_value=natural, natural_result_sha256=call['result_sha256'])
+    if choice_state is not None:
+        bank, history = choice_state
+        receipt['choice'] = _choice_packet(call, prior, field, sources, refs, prepared,
+            dict(registry, operands=bank['operands'], operand_recurrence=bank['operand_recurrence']), history)
     return dict(receipt, replay=dict(spec=deepcopy(spec), arguments=prepared))
 def replay_source(anchor, oracle, backend, *, task):
     'Replay both validated calls on fresh isolated executions and score the consumer.'
@@ -552,7 +587,7 @@ def replay_source(anchor, oracle, backend, *, task):
     if not cells['correct']['oracle']:
         return dict(receipt, status='correct_oracle_failed')
     return dict(receipt, status='invariant' if cells['decoy']['oracle'] else 'sensitive')
-def operands(memory, tools, schemas, ledger, *, allow_proposals=False):
+def operands(memory, tools, schemas, ledger, *, allow_proposals=False, slot=None, locations=None):
     'Offer one unambiguous live operand per visible tool.'
     available = {}
     for call in ledger:
@@ -573,11 +608,13 @@ def operands(memory, tools, schemas, ledger, *, allow_proposals=False):
         for table, provisional in tables:
             choices = {}
             for version, path, field, *rivals in table.get(target, ()):
-                if field not in schema['required'] or field in blocked:
+                if field not in schema['required'] or field in blocked or (slot is not None and slot != field):
                     continue
                 contract = schema['properties'][field]
                 def eligible(producer):
                     for call in available.get(producer, ()):
+                        if locations is not None and (call['call_id'], path) not in locations:
+                            continue
                         try:
                             value = _pointer(call['result'], path)
                         except ModelToolInputError:

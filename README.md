@@ -127,6 +127,25 @@ python -B binding.py sources --input "$completed_attempt"
 
 The actor runs once. Both source values must be present before it chose the consumer call. After the episode, the evaluator repeats that exact tool version in isolation with its other resolved parameters fixed. The natural call must match one arm's value and its replay must reproduce the natural result. A scored pair is sensitive if only the annotated source satisfies the oracle and invariant if both satisfy it. The report separates hint choices on these two groups and counts what choosing the most recent of the same two sources would select. Equal values, missing calls, input mismatches and failed controls stay in the scheduled denominator with their status. The ordinary paired evaluation measures the effect of showing hints on whole-task success.
 
+### Matched source choices
+
+Train `dataflow` from a fresh study root with this version. The checkpoint saves a Recurrence shadow bank alongside EvoCond. Both banks learn from the same write-eligible training episodes and predecision call frontiers. The shadow bank stays out of actor prompts. Earlier checkpoints without this bank can still run the ordinary source substitution test. The matched comparison requires the shadow bank from training.
+
+Use the same checkpoint for trace collection, case sealing, and source replay. Add `--source-choices` to the sealed source replay. Run the offline scorer from the completed attempt after the actor releases its GPU allocation.
+
+```bash
+python -B experiment.py evaluate --root "$run_root" --arm teacher --resume "$checkpoint" \
+  --split validation --operand-probe withheld --source-probe "$cases" --source-choices --run
+python -B binding.py choices --input "$completed_attempt" --checkpoint "$checkpoint" \
+  --tensor-parallel 1 --context 16384 --output "$choice_report" --run
+```
+
+The source choice command verifies the exact paired checkpoint. It merges the actor shards locally with the vendored verl converter and uses those weights for the ToolGraph-style scorer. The temporary merged model uses the report directory's disk and is removed when scoring exits. The score command without `--run` checks the attempt, eligible cases and model identity without loading the model. Use a new report file and set `--tensor-parallel` and `--context` to fit the scoring allocation.
+
+All three selectors receive the same two sources for one consumer slot. Recurrence and EvoCond apply their learned references to that pair. The ToolGraph-style $Q_{\mathrm{llm}}$ adapter reads the predecision history, prior results, tool contracts and the two resolved calls. It gives each call a 0–10 score in both candidate orders. Both passes must prefer the same source by `--score-margin` points (default 1). Ties, small margins and reversals are abstentions. Malformed scores or context overflow are counted separately. The report keeps missed and unaligned replays in the sealed-case denominator. For valid pairs, it reports correct, wrong and abstained choices separately on sensitive and interchangeable cases, plus per-question Recurrence-to-EvoCond transitions, paired accuracy intervals on sensitive cases and scorer cost.
+
+ToolGraph's paper describes catalog probes and a graph-derived action prior. The adapter uses the same neutral tool prior for both candidates since they call the same tool. By default, catalog evidence is the exact field-name relation. Pass `--graph` to add a separately prepared catalog with frozen schema or probe evidence. The JSON object has `format: evocond_toolgraph_catalog_v1` and an `edges` array. Each edge contains `source` and `consumer` tool version hashes, the source JSON Pointer `path`, consumer `argument`, `confidence` in `[0, 1]` and a short `evidence` string. Freeze the catalog and score margin before final test. The scorer input excludes the annotated label, expected result, natural consumer outcome and replay scores. [ToolGraph, §3.3 and §5](https://arxiv.org/html/2611.20569v1)
+
 ## Architecture
 
 ```mermaid

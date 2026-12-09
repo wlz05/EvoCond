@@ -222,6 +222,12 @@ class TransitionTests(unittest.TestCase):
             return operand_observations(calls, tools, infer=True, frontiers={2: frontier})[1]
         self.assertEqual(candidates(split, 1), [])
         self.assertEqual(candidates(split, 2), [(key, 'separated')])
+        matched = set()
+        operand_observations(split, tools, infer=True, frontiers={2: 2}, recurrence=matched)
+        self.assertEqual(matched, {(key[:4], canonical_hash(42))})
+        matched.clear()
+        operand_observations(aliases, tools, infer=True, frontiers={2: 2}, recurrence=matched)
+        self.assertEqual(matched, set())
         memory = new_operands(contrast=True)
         pending = {}
         collect_contrasts(pending, candidates(aliases, 2), base)

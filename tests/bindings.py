@@ -214,6 +214,20 @@ class BindingRuntimeTests(unittest.TestCase):
         result = asyncio.run(scope[method.name](utils, 0, [[1], [2], [3, 4], [5], [6]], None, actor))
         self.assertEqual(result['loss_mask'], [1, 0, 0, 0, 0, 1])
 class DiagnosticTests(unittest.TestCase):
+    def test_counterbalanced_toolgraph_scores_keep_original_source_identity(self):
+        data = dict(slot='value', consumer='c'*64, candidates=[
+            dict(source=dict(call_id='one', path='/value'), version='a'*64, arguments={'value': 17, 'base': 2}),
+            dict(source=dict(call_id='two', path='/id'), version='b'*64, arguments={'value': 42, 'base': 2})])
+        first, reverse = audit_script.choice_prompts(data, {})
+        self.assertEqual(first['candidates']['A'], reverse['candidates']['B'])
+        self.assertEqual(first['candidates']['B'], reverse['candidates']['A'])
+        self.assertTrue(first['candidates']['A']['graph']['exact_field_match'])
+        self.assertEqual(audit_script.choice_verdict(dict(A=8, B=2), dict(A=2, B=8), 1), 0)
+        self.assertEqual(audit_script.choice_verdict(dict(A=2, B=8), dict(A=8, B=2), 1), 1)
+        self.assertIsNone(audit_script.choice_verdict(dict(A=8, B=2), dict(A=8, B=2), 1))
+        self.assertIsNone(audit_script.choice_verdict(dict(A=8, B=8), dict(A=8, B=8), 1))
+        with self.assertRaises(ValueError):
+            audit_script.choice_verdict(dict(A=True, B=2), dict(A=2, B=8), 1)
     def source_pairs(self):
         calls = [
             call_record('one', 'lookup', 'a'*64, True, {'a_limit': 1, 'customer': 'acct'}, {'id': 'right'}),

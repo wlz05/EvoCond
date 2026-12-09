@@ -156,8 +156,10 @@ class StageTests(unittest.TestCase):
         task = task_identity(question)
         registry = deepcopy(self.dispatcher.registry)
         correct, decoy, consumer = (registry['aliases'][name] for name in ('add', 'report', 'format'))
-        registry['operands'] = new_operands()
-        registry['operands']['targets'][consumer] = [[correct, '/value', 'x']]
+        registry['operands'] = new_operands(contrast=True)
+        registry['operands']['proposals'][consumer] = [[correct, '/value', 'x', decoy]]
+        registry['operand_recurrence'] = new_operands()
+        registry['operand_recurrence']['proposals'][consumer] = [[decoy, '/value', 'x']]
         case = dict(consumer=dict(tool_version=consumer, occurrence=1, argument='x'),
             correct=dict(tool_version=correct, occurrence=1, path='/value'),
             decoy=dict(tool_version=decoy, occurrence=1, path='/value'),
@@ -165,7 +167,8 @@ class StageTests(unittest.TestCase):
         manifest = dict(format=SOURCE_PROBE_FORMAT, cases={task: case})
         protocol = dict(format=OPERAND_PROBE_FORMAT, mode='withheld', split='validation',
             checkpoint_sha256='a'*64, dataset_sha256='b'*64, protocol_sha256='c'*64,
-            source_sha256='d'*64, environment_sha256='e'*64, source_cases_sha256=canonical_hash(manifest))
+            source_sha256='d'*64, environment_sha256='e'*64, source_cases_sha256=canonical_hash(manifest),
+            source_choices=True)
         config = dict(self.config, contextual=dict(self.config['contextual'], variant='dataflow', top_k=4))
         for name, value, late, expected in (('distinct', 9, False, 'sensitive'),
                 ('invariant', 9, False, 'invariant'), ('equal', 7, False, 'equal_values'),
@@ -203,8 +206,17 @@ class StageTests(unittest.TestCase):
                     self.assertEqual(receipt['shared_input'], 'matched')
                     self.assertEqual(receipt['hint'], 'correct')
                     self.assertCountEqual(backend.replays, [('format', {'x': 7, 'y': 3}), ('format', {'x': 9, 'y': 3})])
+                    packet = receipt['choice']
+                    self.assertEqual(packet['sha256'], canonical_hash(packet['data']))
+                    candidates = packet['data']['candidates']
+                    self.assertEqual(candidates[packet['votes']['evocond']]['arguments'], {'x': 7, 'y': 3})
+                    self.assertEqual(candidates[packet['votes']['recurrence']]['arguments'], {'x': 9, 'y': 3})
+                    self.assertEqual([row['name'] for row in packet['data']['prefix']], ['add', 'report'])
+                    self.assertNotIn('Format the value', [row['content'] for row in packet['data']['history']])
+                    self.assertNotIn('oracle', packet['data'])
                 else:
                     self.assertFalse(backend.replays)
+                    self.assertNotIn('choice', receipt)
     def test_literal_candidates_cross_windows_and_restart_without_becoming_confirmed(self):
         for variant, batches in (('recurrence', 2), ('recurrence', 1), ('explicit', 1)):
             with self.subTest(variant=variant, batches=batches):

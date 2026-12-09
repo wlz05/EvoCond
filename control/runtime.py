@@ -454,7 +454,7 @@ class Runtime:
             context.pop('operand_frontier', None)
         if self.collect_source_traces or self.source_cases:
             context['source_revised'] = True
-            for key in ('source_trace_frontier', 'source_trace_consumers', 'source_shadow', 'source_anchor'):
+            for key in ('source_trace_frontier', 'source_trace_consumers', 'source_shadow', 'source_anchor', 'source_choice_history'):
                 context.pop(key, None)
         context.pop('subtask_feedback', None)
         context['last_subtask'], context['plan_error'] = None, None
@@ -705,8 +705,10 @@ class Runtime:
                     and 'source_anchor' not in context and not context.get('source_revised')):
                 from control.evidence import source_anchor
                 turn, frontier, hints = context.get('source_shadow', (None, None, []))
+                history = context.get('source_choice_history')
                 anchor = source_anchor(case, record, context['calls'], context['dispatcher'].registry,
-                    hints, frontier=frontier if turn == context['assistant_turn']-1 else None)
+                    hints, frontier=frontier if turn == context['assistant_turn']-1 else None,
+                    choice_state=(self.engine.registry, history) if history is not None else None)
                 if anchor is not None:
                     updates['source_anchor'] = anchor
             if success and record['bindings'] and 'operand_counts' in context:

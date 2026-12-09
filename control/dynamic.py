@@ -129,8 +129,15 @@ def validate(registry: dict) -> None:
     if not isinstance(nodes, dict) or not isinstance(edges, dict) or set(semantic) != set(nodes):
         raise ValueError("Semantic and structural nodes are not version-aligned")
     if 'operands' in registry:
-        from control.evidence import validate_operands
+        from control.evidence import BINDINGS, CONTRAST_BINDINGS, validate_operands
         validate_operands(registry['operands'], semantic)
+        if 'operand_recurrence' in registry:
+            shadow = registry['operand_recurrence']
+            validate_operands(shadow, semantic)
+            if shadow['format'] != BINDINGS or registry['operands']['format'] != CONTRAST_BINDINGS:
+                raise ValueError('Recurrence shadow requires paired operand memory formats')
+    elif 'operand_recurrence' in registry:
+        raise ValueError('Recurrence shadow requires a primary operand bank')
     for version, item in semantic.items():
         if not isinstance(item, dict) or not isinstance(nodes[version], dict):
             raise ValueError("Malformed versioned tool")
