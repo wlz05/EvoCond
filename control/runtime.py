@@ -481,6 +481,11 @@ class Runtime:
             if self.operand_probe is not None:
                 for tier, receipt in selection.get('operand_opportunities', {}).items():
                     context['operand_opportunities'].setdefault(tier, receipt)
+                if 'lookup_offer' in selection and 'source_lookup' not in context:
+                    context['source_lookup'] = dict(deepcopy(selection['lookup_offer']), receipts=[], called_first=False,
+                        followup=False, used=False)
+                if selection.get('lookup_followup'):
+                    context['source_lookup']['followup'] = True
         context.update(assistant_turn=context.get('assistant_turn', 0)+1,
             history=context['history']+[dict(role='assistant', content=response)], last_subtask=subtask)
     def select(self, identity, *, top_k=3):
@@ -630,6 +635,10 @@ class Runtime:
                        if row['changed'] and row['executed']})
     def check(self, identity, name, arguments, schemas):
         context = self.active_context(identity)
+        budget = (self.operand_probe or {}).get('source_lookup_budget')
+        if budget is not None and context.get('source_lookup_tool_calls', 0) >= budget:
+            context['source_lookup_budget_blocks'] = context.get('source_lookup_budget_blocks', 0)+1
+            return dict(decision='conflict', blocked=True, reason='source_lookup_tool_budget_exhausted')
         if 'recovery' in context:
             from control.recovery import check_call
             checked = check_call(context['recovery'], name, arguments, subtask=context['last_subtask'],
@@ -691,7 +700,25 @@ class Runtime:
             invocation = dict(name=name, tool_version=version, success=success, subtask=subtask,
                 relation_context=deepcopy(context.get('relation_context')))
             updates.update(plan=plan, invocations=context['invocations']+[invocation], calls=context['calls']+[record])
-            case = self.source_cases.get(context['task_id']) if source_consumer else None
+            lookup_mode = (self.operand_probe or {}).get('source_lookup')
+            if lookup_mode:
+                updates['source_lookup_tool_calls'] = context.get('source_lookup_tool_calls', 0)+1
+                if source_consumer:
+                    updates['source_lookup_consumers'] = [*context.get('source_lookup_consumers', []), record['call_id']]
+            case = self.source_cases.get(context['task_id']) if source_consumer and not lookup_mode else None
+            lookup = context.get('source_lookup')
+            if source_consumer and lookup is not None and not context.get('source_revised'):
+                plan = lookup['plan']
+                if (context['assistant_turn'] == lookup['turn']+1 and version == plan['version']
+                        and record['arguments_sha256'] == dynamic.digest(plan['arguments'])):
+                    updates['source_lookup'] = dict(lookup, receipts=[*lookup['receipts'], record],
+                        called_first=lookup['called_first'] or len(context['calls']) == lookup['frontier'])
+                if success and version == plan['consumer'] and lookup['followup'] and len(lookup['receipts']) == 1:
+                    acquired = lookup['receipts'][0]
+                    from control.evidence import _escape
+                    if any((row['source_call_id'], row['source_path'], row['target_path']) ==
+                            (acquired['call_id'], plan['path'], '/'+_escape(plan['argument'])) for row in record['bindings']):
+                        updates['source_lookup'] = dict(lookup, used=True)
             if source_consumer and 'operand_frontiers' in context:
                 turn, frontier = context.get('operand_frontier', (None, None))
                 if turn == context['assistant_turn']-1:
@@ -788,7 +815,24 @@ class Runtime:
             outcome['source_trace'] = dict(format=SOURCE_TRACE_FORMAT, status='revised' if revised else 'observed',
                 calls=[] if revised else context['calls'], consumers=context.get('source_trace_consumers', []))
         case = self.source_cases.get(context['task_id'])
-        if case is not None:
+        lookup_mode = (self.operand_probe or {}).get('source_lookup')
+        if lookup_mode:
+            from control.evidence import lookup_result
+            lookup = context.get('source_lookup')
+            decision = None if lookup is None else {key: lookup[key] for key in ('turn', 'prefix_sha256', 'candidates_sha256')}
+            if decision is not None:
+                decision['plan_sha256'] = dynamic.digest(lookup['plan'])
+            outcome['source_lookup'] = dict(eligible=decision, offered=decision is not None and lookup_mode == 'guided',
+                calls=len(lookup['receipts']) if lookup is not None else 0,
+                tool_calls=context.get('source_lookup_tool_calls', 0),
+                budget_blocks=context.get('source_lookup_budget_blocks', 0),
+                called_first=lookup['called_first'] if lookup is not None else False,
+                followup=lookup['followup'] if lookup is not None else False,
+                used=lookup['used'] if lookup is not None else False)
+            if case is not None:
+                outcome['source_lookup']['result'] = ('revised' if context.get('source_revised')
+                    else lookup_result(case, context['calls'], context.get('source_lookup_consumers', ())))
+        elif case is not None:
             from control.evidence import replay_source
             outcome['source_substitution'] = replay_source(context.get('source_anchor'), case['oracle'],
                 context['dispatcher'].backend, task=context['task_id'])

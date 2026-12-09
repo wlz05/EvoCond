@@ -23,7 +23,7 @@ from control.runtime import validate_config as validate_runtime
 from control.runtime import execution_context_fingerprint
 from control.runtime import verify_checkpoint
 from control.runtime import FORMAT as RUNTIME_FORMAT
-from control.evidence import OPERAND_PROBE_FORMAT, OPERAND_PROBE_MODES, operand_probe, source_cases
+from control.evidence import OPERAND_PROBE_FORMAT, OPERAND_PROBE_MODES, SOURCE_LOOKUP_MODES, operand_probe, source_cases
 from splits import audit, file_digest, rows
 from convert import prepared, validate_official_row, question_hash
 from control.contracts import publish, relative, strict_json
@@ -417,7 +417,7 @@ def search_protocol(path, cell, frozen, root, arm, workspace):
         protocol_sha256=canonical_hash(spec)), str(actor)
 
 def operand_protocol(frozen, current, split, mode, resume, environment_hash, source_manifest=None,
-                     collect_source_traces=False, source_choices=False):
+                     collect_source_traces=False, source_choices=False, source_lookup=None):
     from control.stage import BINDING_MODES
     config = frozen['config']
     if (config.get('contextual') or {}).get('variant') not in BINDING_MODES:
@@ -434,6 +434,9 @@ def operand_protocol(frozen, current, split, mode, resume, environment_hash, sou
         protocol['collect_source_traces'] = True
     if source_choices:
         protocol['source_choices'] = True
+    if source_lookup is not None:
+        protocol['source_lookup'] = source_lookup
+        protocol['source_lookup_budget'] = config['budget']['max_turns']
     return operand_probe(protocol)
 
 def launch_spec(frozen, root, arm, *, stage="train", split="validation", resume=None, attempt="attempt"):
@@ -609,8 +612,9 @@ def main():
     parser.add_argument('--search-adoption', help='Select the new checkpoint branch from a disjoint calibration receipt')
     parser.add_argument('--operand-probe', choices=OPERAND_PROBE_MODES,
         help='Replay a frozen operand checkpoint with the chosen hint exposure')
-    parser.add_argument('--source-probe', help='Annotated source pairs for the withheld operand evaluation')
+    parser.add_argument('--source-probe', help='Annotated source pairs for source replay or lookup evaluation')
     parser.add_argument('--source-choices', action='store_true', help='Capture a matched three-arm source decision panel')
+    parser.add_argument('--source-lookup', choices=SOURCE_LOOKUP_MODES, help='Evaluate the optional evidence lookup with matched budgets')
     parser.add_argument('--collect-source-traces', action='store_true',
         help='Record structured call evidence from a hints-withheld evaluation')
     parser.add_argument("--run", action="store_true")
@@ -621,7 +625,9 @@ def main():
         parser.error('Use --search-probe with one of --search-cell or --search-adoption for validation without --resume')
     if args.operand_probe and (args.stage != 'evaluate' or not args.resume or args.search_probe):
         parser.error('--operand-probe requires evaluate and its paired --resume checkpoint')
-    if args.source_probe and args.operand_probe != 'withheld':
+    if args.source_lookup and (args.operand_probe != 'deployed' or not args.source_probe or args.source_choices):
+        parser.error('--source-lookup requires --operand-probe deployed and --source-probe')
+    if args.source_probe and not args.source_lookup and args.operand_probe != 'withheld':
         parser.error('--source-probe requires --operand-probe withheld')
     if args.source_choices and not args.source_probe:
         parser.error('--source-choices requires --source-probe')
@@ -670,13 +676,15 @@ def main():
         source_manifest = source_cases(read(relative(workspace, args.source_probe)))
         dataset = Path(frozen['config']['datasets'][args.split])
         prepared_from = source_manifest.get('preparation')
-        if args.source_choices:
+        if args.source_choices or args.source_lookup:
             from control.evidence import CONTRAST_BINDINGS
             bank = read(Path(resume)/'method_runtime/runtime.json')['registry']
             if ((frozen['config'].get('contextual') or {}).get('variant') != 'dataflow'
-                    or 'operand_recurrence' not in bank or bank.get('operands', {}).get('format') != CONTRAST_BINDINGS
+                    or bank.get('operands', {}).get('format') != CONTRAST_BINDINGS
                     or prepared_from is None or any('decision' not in case for case in source_manifest['cases'].values())):
-                raise ValueError('Source choices require a paired Recurrence shadow and independently sealed decisions')
+                raise ValueError('Source lookup and choices require a Dataflow bank and independently sealed decisions')
+            if args.source_choices and 'operand_recurrence' not in bank:
+                raise ValueError('Source choices require the paired Recurrence shadow')
         if prepared_from is not None and (
                 prepared_from['checkpoint_sha256'] != file_digest(Path(resume)/'checkpoint.json')
                 or prepared_from['dataset_sha256'] != file_digest(dataset) or prepared_from['split'] != args.split):
@@ -722,6 +730,9 @@ def main():
         if source_manifest is not None:
             preview['source_cases'] = len(source_manifest['cases'])
             preview['source_choices'] = args.source_choices
+            if args.source_lookup:
+                preview['source_lookup'] = args.source_lookup
+                preview['source_lookup_budget'] = frozen['config']['budget']['max_turns']
         if args.collect_source_traces:
             preview['collect_source_traces'] = True
     print(json.dumps(dict(preview, log=env['LOG_PATH'])))
@@ -748,7 +759,7 @@ def main():
             if source_manifest is not None:
                 write_new(target/'sources.json', source_manifest)
             write_new(probe_file, operand_protocol(frozen, current, args.split, args.operand_probe,
-                resume, environment_hash, source_manifest, args.collect_source_traces, args.source_choices))
+                resume, environment_hash, source_manifest, args.collect_source_traces, args.source_choices, args.source_lookup))
         write_new(record, {"command": command, "stage": args.stage, "split": args.split,
                            "protocol_sha256": canonical_hash(frozen),
                            "resume": args.resume if probe is None else Path(resume).relative_to(workspace).as_posix(),

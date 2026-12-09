@@ -146,6 +146,23 @@ All three selectors receive the same two sources for one consumer slot. Recurren
 
 ToolGraph's paper describes catalog probes and a graph-derived action prior. The adapter uses the same neutral tool prior for both candidates since they call the same tool. By default, catalog evidence is the exact field-name relation. Pass `--graph` to add a separately prepared catalog with frozen schema or probe evidence. The JSON object has `format: evocond_toolgraph_catalog_v1` and an `edges` array. Each edge contains `source` and `consumer` tool version hashes, the source JSON Pointer `path`, consumer `argument`, `confidence` in `[0, 1]` and a short `evidence` string. Freeze the catalog and score margin before final test. The scorer input excludes the annotated label, expected result, natural consumer outcome and replay scores. [ToolGraph, §3.3 and §5](https://arxiv.org/html/2611.20569v1)
 
+### Evidence lookup before consumption
+
+When two live sources leave a required operand ambiguous, EvoCond can suggest a third evidence tool before the consumer. The tool must already be visible, have an execution-confirmed link into that slot, declare an isolated read-only computation, and accept required typed arguments grounded in the two producers' shared inputs. An episode offers at most one lookup. Both a lookup and the intended consumer must fit the remaining tool and turn budget. If the actor looks up the evidence first, the next turn can refer to the new result when it separates a tie or corroborates one of two distinct values. The actor chooses whether to call the tool or use the evidence.
+
+Reuse the same Dataflow checkpoint and independently sealed cases from the source substitution workflow. The cases provide offline slot labels. Lookup selection uses the frozen bank and the live prefix. Both arms retain deployed operand hints and use the same semantic retrieval rule. They share the frozen token and turn limits and a hard cap on executed tools equal to the configured `max_turns`. The shadow lookup in `control` records eligibility while `guided` displays the lookup and its follow-up reference. The lookup consumes an ordinary actor action within that budget. The first-opportunity comparison checks that the ordered tool list agrees before the lookup.
+
+```bash
+for arm in control guided; do
+  python -B experiment.py evaluate --root "$run_root" --arm teacher --resume "$checkpoint" \
+    --split validation --operand-probe deployed --source-probe "$cases" --source-lookup "$arm" --run || break
+done
+python -B binding.py lookup --input "$control_attempt" --guided "$guided_attempt" \
+  --judge "$judge_output" --output "$lookup_report" --run
+```
+
+Score the two completed answer exports with the existing judge manifest under labels `control` and `guided`, then pass that judge output to `binding.py lookup`. The report pairs full-split pass@1 and gives a separate readout for matched first lookup opportunities. Reviewed slots track correct and wrong values, other values, changed surrounding arguments, and consumers that were never reached. Several mechanisms can lower wrong selections, so inspect the per-question transitions alongside correct selections, task success, and executed calls. The report also counts shown, executed, and adopted lookup suggestions. Use the same frozen settings for the locked final test. [experiment.py](experiment.py) · [binding.py](binding.py)
+
 ## Architecture
 
 ```mermaid

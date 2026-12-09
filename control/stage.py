@@ -227,6 +227,37 @@ class Engine:
             available=available, requirements=known.get('requirements'), slots=known.get('slots', ()),
             progress=dict(completed=sum(row['status'] == 'completed' for row in plan.values()),
                 total=len(plan), turn=context['assistant_turn'], budget=known.get('budget'), remaining_goal=remaining))
+    def source_lookup(self, context, output, tools):
+        protocol = self.runtime.operand_probe or {}
+        mode = protocol.get('source_lookup')
+        if mode is None or context.get('source_revised'):
+            return
+        turn = context['assistant_turn']
+        spent = context.get('source_lookup_tool_calls', 0)
+        budget = protocol['source_lookup_budget']
+        lookup = context.get('source_lookup')
+        if lookup is not None:
+            consumed = any(call['tool_version'] == lookup['plan']['consumer'] for call in context['calls'][lookup['frontier']:])
+            if turn == lookup['turn']+1 and spent < budget and lookup['called_first'] and not consumed:
+                hint = evidence.lookup_reference(lookup['plan'], lookup['receipts'], tools, output['schemas'])
+                if hint is not None:
+                    output['lookup_followup'] = True
+                    if mode == 'guided':
+                        output['operand_hints'] = [row for row in output['operand_hints'] if row['tool'] != hint['tool']]+[hint]
+            return
+        if turn+1 >= self.options['horizon_steps']-1 or spent+2 > budget:
+            return
+        plan = evidence.lookup_plan(self.registry['operands'], tools, output['schemas'], context['calls'])
+        if plan is None:
+            return
+        output['lookup_offer'] = dict(plan=plan, turn=turn, frontier=len(context['calls']),
+            prefix_sha256=dynamic.digest([context['history'], context['calls'], context['plan']]),
+            candidates_sha256=dynamic.digest(output['schemas']))
+        if mode == 'guided':
+            decision = {key: plan[key] for key in ('tool', 'arguments', 'consumer_name', 'argument', 'path')}
+            text = json.dumps(decision, separators=(',', ':')).replace('<', '\\u003c').replace('>', '\\u003e')
+            output['note'] += (' Two live sources are ambiguous. If the indicated consumer is needed, first call '
+                'this already available evidence tool on its own. Check the returned field before consuming it. '+text)
     def select(self, context, schemas):
         turn = context['assistant_turn']
         if turn in context['selection_cache']:
@@ -336,6 +367,7 @@ class Engine:
                 elif operand_probe['mode'] == 'confirmed':
                     hints = [hint for hint in hints if hint.get('status') != 'proposed']
             output['operand_hints'] = hints
+            self.source_lookup(context, output, registry['semantic'])
             if output['operand_hints']:
                 hints = json.dumps(output['operand_hints'], separators=(',', ':')).replace('<', '\\u003c').replace('>', '\\u003e')
                 if any(row.get('status') == 'proposed' for row in output['operand_hints']):

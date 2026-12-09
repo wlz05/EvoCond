@@ -362,6 +362,8 @@ def publish_operands(memory, explicit, witnesses, limit):
     return result, report
 OPERAND_PROBE_FORMAT = 'evocond_operand_probe_v1'
 OPERAND_PROBE_MODES = ('withheld', 'confirmed', 'deployed')
+SOURCE_LOOKUP_MODES = ('control', 'guided')
+SOURCE_LOOKUP_RESULTS = ('correct', 'wrong', 'other', 'not_reached', 'decision_changed', 'revised')
 SOURCE_PROBE_FORMAT = 'evocond_source_probe_v1'
 SOURCE_TRACE_FORMAT = 'evocond_source_trace_v1'
 SOURCE_ARMS = ('correct', 'decoy')
@@ -378,11 +380,16 @@ def operand_probe(value):
             raise ValueError('Collect source traces in a separate hints-withheld attempt')
         fields.add('collect_source_traces')
     if isinstance(value, dict) and 'source_cases_sha256' in value:
-        if value.get('mode') != 'withheld':
+        if value.get('mode') != ('deployed' if 'source_lookup' in value else 'withheld'):
             raise ValueError('Source substitution uses the hints-withheld trajectory')
         controls += ('source_cases_sha256',)
+    if isinstance(value, dict) and 'source_lookup' in value:
+        if (value['source_lookup'] not in SOURCE_LOOKUP_MODES or 'source_cases_sha256' not in controls
+                or type(value.get('source_lookup_budget')) is not int or value['source_lookup_budget'] < 1):
+            raise ValueError('Source lookup requires a deployed operand evaluation with sealed cases')
+        fields.update(('source_lookup', 'source_lookup_budget'))
     if isinstance(value, dict) and 'source_choices' in value:
-        if value['source_choices'] is not True or 'source_cases_sha256' not in controls:
+        if value['source_choices'] is not True or 'source_cases_sha256' not in controls or 'source_lookup' in fields:
             raise ValueError('Source choice capture requires a sealed source substitution attempt')
         fields.add('source_choices')
     if (not isinstance(value, dict) or set(value) != fields.union(controls)
@@ -646,6 +653,103 @@ def operands(memory, tools, schemas, ledger, *, allow_proposals=False, slot=None
                 break
             blocked.update(choices)
     return hints
+def lookup_plan(memory, tools, schemas, ledger):
+    'Find a fresh confirmed route from a shared input to an ambiguous slot.'
+    if memory['format'] != CONTRAST_BINDINGS:
+        return None
+    visible = {row['tool_version']: row['name'] for row in schemas}
+    calls = {}
+    for call in ledger:
+        calls.setdefault(call['tool_version'], []).append(call)
+    for target, name in visible.items():
+        confirmed = memory['targets'].get(target, ())
+        if not confirmed:
+            continue
+        spec = tools[target]
+        contract = function_schema(spec['code'], spec['name'])
+        for field in contract['required']:
+            links = {(source, path) for source, path, slot in confirmed if slot == field}
+            for source, path, slot, rival in memory['proposals'].get(target, ()):
+                if slot == field:
+                    links.update(((source, path), (rival, path)))
+            seen = []
+            for source, path in sorted(links):
+                for call in calls.get(source, ()):
+                    if not call['success'] or not call['result_available']:
+                        continue
+                    try:
+                        value = _pointer(call['result'], path)
+                    except ModelToolInputError:
+                        continue
+                    if _literal(value) and _fits(value, contract['properties'][field]):
+                        seen.append((call, value))
+            if len(seen) != 2 or seen[0][0]['tool_version'] == seen[1][0]['tool_version']:
+                continue
+            if operands(memory, tools, [dict(name=name, tool_version=target)], ledger, allow_proposals=True, slot=field):
+                continue
+            (left, left_value), (right, right_value) = seen
+            if type(left_value) is not type(right_value):
+                continue
+            values = sorted({canonical_hash(value) for _, value in seen})
+            common = {key: value for key, value in left['arguments'].items() if key in right['arguments'] and _literal(value)
+                and canonical_hash(value) == canonical_hash(right['arguments'][key]) and canonical_hash(value) not in values}
+            routes = []
+            for source, path, slot in confirmed:
+                if slot != field or source == target or source not in visible or source in calls:
+                    continue
+                tool = tools[source]
+                if tool['side_effects'].strip().casefold() not in ('none', 'pure', 'read-only',
+                        'isolated computation; no host filesystem or network access'):
+                    continue
+                required = function_schema(tool['code'], tool['name'])
+                if not required['required'] or not all(key in common and _fits(common[key], required['properties'][key])
+                        for key in required['required']):
+                    continue
+                arguments = {key: common[key] for key in required['required']}
+                if len(str(arguments).encode('utf-8')) > 512:
+                    continue
+                routes.append(dict(tool=visible[source], version=source, path=path, arguments=arguments))
+            if len(routes) == 1:
+                return dict(routes[0], consumer=target, consumer_name=name, argument=field,
+                    values=values, value_type=type(left_value).__name__)
+    return None
+def lookup_reference(plan, receipts, tools, schemas):
+    'Read only a verified result of the recommended next isolated call.'
+    if len(receipts) != 1 or not any(row['tool_version'] == plan['consumer'] and row['name'] == plan['consumer_name']
+            for row in schemas):
+        return None
+    call = receipts[0]
+    if not call['success'] or not call['result_available']:
+        return None
+    try:
+        value = _pointer(call['result'], plan['path'])
+    except ModelToolInputError:
+        return None
+    spec = tools[plan['consumer']]
+    slot = function_schema(spec['code'], spec['name'])['properties'][plan['argument']]
+    if type(value).__name__ != plan['value_type'] or not _literal(value) or not _fits(value, slot):
+        return None
+    digest = canonical_hash(value)
+    separates = digest not in plan['values'] if len(plan['values']) == 1 else digest in plan['values']
+    if not separates or any(digest == item for _, item in _fields(call['arguments'], arrays=True)):
+        return None
+    return dict(tool=plan['consumer_name'], argument=plan['argument'],
+        value={REFERENCE: dict(call_id=call['call_id'], path=plan['path'])})
+def lookup_result(case, calls, consumers):
+    'Score the reviewed consumer slot without using the new execution as gold.'
+    target = case['consumer']
+    matching = [call for call in calls if call['tool_version'] == target['tool_version']]
+    if len(matching) < target['occurrence']:
+        return 'not_reached'
+    call = matching[target['occurrence']-1]
+    if call['call_id'] not in consumers:
+        return 'not_reached'
+    field = target['argument']
+    untouched = {key: value for key, value in call['arguments'].items() if key != field}
+    if field not in call['arguments'] or canonical_hash(untouched) != case['decision']['other_arguments_sha256']:
+        return 'decision_changed'
+    value = canonical_hash(call['arguments'][field])
+    return 'correct' if value == case['verified_values']['correct'] else 'wrong' if value == case['verified_values']['decoy'] else 'other'
 def reference_parameters(parameters):
     'Expose the shared reference syntax without weakening resolved validation.'
     reference = {"type": "object", "properties": {REFERENCE: {"type": "object", "properties": {

@@ -217,6 +217,63 @@ class StageTests(unittest.TestCase):
                 else:
                     self.assertFalse(backend.replays)
                     self.assertNotIn('choice', receipt)
+    def test_source_lookup_matches_prefix_and_uses_one_new_verified_result(self):
+        question = 'sum and format the requested value'
+        task = task_identity(question)
+        registry = deepcopy(self.dispatcher.registry)
+        first, rival, probe, consumer = (registry['aliases'][name] for name in ('add', 'report', 'verify', 'format'))
+        registry['operands'] = new_operands(contrast=True)
+        registry['operands']['targets'][consumer] = [[probe, '/value', 'x']]
+        registry['operands']['proposals'][consumer] = [[first, '/value', 'x', rival]]
+        case = dict(consumer=dict(tool_version=consumer, occurrence=1, argument='x'),
+            correct=dict(tool_version=probe, path='/value', occurrence=1),
+            decoy=dict(tool_version=rival, path='/value', occurrence=1),
+            shared_input=dict(correct='/x', decoy='/x'), oracle=dict(path='', equals=13),
+            verified_values=dict(correct=canonical_hash(12), decoy=canonical_hash(9), shared_input=canonical_hash(5)),
+            decision=dict(prefix_sha256='a'*64, other_arguments_sha256=canonical_hash({'y': 1})))
+        manifest = dict(format=SOURCE_PROBE_FORMAT, cases={task: case})
+        config = dict(self.config, contextual=dict(self.config['contextual'], variant='dataflow', top_k=4))
+        points = []
+        for mode in ('control', 'guided'):
+            folder = self.runtime.root/mode
+            dispatcher = dispatcher_class()(folder/'registry.json', Backend(), initial_registry=registry)
+            protocol = dict(format=OPERAND_PROBE_FORMAT, mode='deployed', split='validation',
+                checkpoint_sha256='a'*64, dataset_sha256='b'*64, protocol_sha256='c'*64, source_sha256='d'*64,
+                environment_sha256='e'*64, source_cases_sha256=canonical_hash(manifest), source_lookup=mode,
+                source_lookup_budget=4)
+            runtime = Runtime(config, dispatcher, encoder=Encoder(), probe_root=folder,
+                operand_probe=protocol, source_manifest=manifest)
+            episode = runtime.begin(question, PLAN, split='validation')
+            inputs = dict(x=5, y=6)
+            runtime.select(episode)
+            runtime.assistant(episode, 'Gather both sources')
+            runtime.observe(episode, 'add', dict(value=9), success=True, version=first, arguments=inputs)
+            runtime.observe(episode, 'report', dict(value=9), success=True, version=rival, arguments=inputs)
+            selection = runtime.select(episode)
+            self.assertEqual(selection['lookup_offer']['plan']['tool'], 'verify')
+            self.assertEqual('first call' in selection['note'], mode == 'guided')
+            if mode == 'guided':
+                runtime.assistant(episode, 'Call the evidence tool first')
+                acquired = runtime.observe(episode, 'verify', dict(value=12), success=True, version=probe,
+                    arguments=inputs, source_consumer=True)
+                followup = runtime.select(episode)
+                self.assertTrue(followup['lookup_followup'])
+                self.assertNotIn('lookup_offer', followup)
+                hint, = followup['operand_hints']
+                args, bindings = resolve_arguments(dict(x=hint['value'], y=1), [acquired])
+            else:
+                args, bindings = dict(x=9, y=1), []
+            runtime.assistant(episode, 'Consume the operand')
+            runtime.observe(episode, 'format', 13, success=True, version=consumer, arguments=args,
+                bindings=bindings, source_consumer=True)
+            self.assertIs(runtime.check(episode, 'verify', inputs, [])['blocked'], mode == 'guided')
+            runtime.finish(episode)
+            receipt = json.loads((folder/'outcomes.jsonl').read_text(encoding='utf-8'))['source_lookup']
+            self.assertEqual(receipt['result'], 'correct' if mode == 'guided' else 'wrong')
+            self.assertIs(receipt['called_first'], mode == 'guided')
+            self.assertIs(receipt['used'], mode == 'guided')
+            points.append(receipt['eligible'])
+        self.assertEqual(points[0], points[1])
     def test_literal_candidates_cross_windows_and_restart_without_becoming_confirmed(self):
         for variant, batches in (('recurrence', 2), ('recurrence', 1), ('explicit', 1)):
             with self.subTest(variant=variant, batches=batches):
