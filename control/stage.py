@@ -12,7 +12,7 @@ from control import bandit, drift, dynamic, evidence, fatigue, mixing as fusion,
 from control.context import embedding
 from control.context import visible
 FORMAT = 'evocond_contextual_stage_v6'
-BINDING_MODES = ('explicit', 'dataflow')
+BINDING_MODES = ('explicit', 'recurrence', 'dataflow')
 OPERAND_MODES = ('references', *BINDING_MODES)
 DEFAULTS = dict(recall=12, top_k=3, neighbors=8, horizon=128, limit=64, bandwidth=1.0, decay=1.0,
                 shrinkage=1.0, epsilon=.2, rollouts=8, seed=42, variant='full', horizon_steps=7,
@@ -73,13 +73,13 @@ class Engine:
         self.options = settings(runtime.config['contextual'])
         self.operand_mode = self.options['variant'] in OPERAND_MODES
         self.operand_memory = self.options['variant'] in BINDING_MODES
-        self.operand_inference = self.options['variant'] == 'dataflow'
+        self.operand_inference = self.options['variant'] in ('recurrence', 'dataflow')
         self.encoder, self.encoder_id = runtime.encoder, runtime.config['encoder_id']
         self.phase, self.groups, self.logs = 0, {}, []
         registry = identity.attach(runtime.dispatcher.registry)
         registry.setdefault('relations', relations.new(**{key: self.options[key] for key in ('horizon', 'limit', 'bandwidth', 'decay', 'shrinkage')}))
         if self.operand_memory:
-            registry.setdefault('operands', evidence.new_operands())
+            registry.setdefault('operands', evidence.new_operands(contrast=self.options['variant'] == 'dataflow'))
         runtime.dispatcher.replace_registry(registry, expected_sha256=dynamic.digest(runtime.dispatcher.registry))
         self.alignment = identity.initialize(registry, self.encoder, self.encoder_id)
         if self.operand_mode or self.options['variant'] in ('simple', 'noidentity'):
@@ -151,6 +151,8 @@ class Engine:
         base = context['task_id']
         if self.operand_mode:
             context['operand_counts'] = dict(offered=0, references=0, matched_hints=0)
+        if self.operand_memory and self.registry['operands']['format'] == evidence.CONTRAST_BINDINGS:
+            context['operand_frontiers'] = {}
         if self.runtime.operand_probe is not None:
             context['operand_opportunities'] = {}
         if self.operand_inference:
@@ -414,6 +416,7 @@ class Engine:
         explicit, witnesses = set(self.operand_window[0]), dict(self.operand_window[1])
         if self.operand_inference and self.pending_registry is None:
             witnesses = evidence.operand_witnesses(registry['operands'])
+        contrast = self.operand_memory and registry['operands']['format'] == evidence.CONTRAST_BINDINGS
         for base, rows in sorted(groups.items()):
             for row in sorted(rows, key=lambda row: row['ordinal']):
                 private = row['dispatcher'].registry
@@ -432,9 +435,11 @@ class Engine:
                     for row in rows:
                         if row['terminal_success'] and (not self.operand_inference or row['operand_policy']['allow_write']):
                             links, candidates = evidence.operand_observations(row['calls'],
-                                row['dispatcher'].registry['semantic'], infer=self.operand_inference)
+                                row['dispatcher'].registry['semantic'], infer=self.operand_inference,
+                                frontiers=row['operand_frontiers'] if contrast else None)
                             explicit.update(links)
-                            evidence.collect_operands(witnesses, candidates, base)
+                            collect = evidence.collect_contrasts if contrast else evidence.collect_operands
+                            collect(witnesses, candidates, base)
                 continue
             events = [deepcopy(event) for row in rows for event in row['pending_relations']]
             store = identity.catalogue(registry)

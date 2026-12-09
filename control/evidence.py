@@ -9,6 +9,7 @@ from control.isolation import ModelToolInputError, canonical_hash, finite_inputs
 from control.contracts import _schema_check
 FORMAT = "searl_explicit_dataflow_v1"
 BINDINGS = 'evocond_operand_memory_v3'
+CONTRAST_BINDINGS = 'evocond_operand_memory_v4'
 LEGACY_BINDINGS = 'evocond_operand_memory_v1'
 EXPOSED_BINDINGS = 'evocond_operand_memory_v2'
 REFERENCE = "__searl_result_ref__"
@@ -157,16 +158,52 @@ def _fields(value, path='', *, arrays=False):
     elif isinstance(value, list) and arrays:
         for index, child in enumerate(value):
             yield from _fields(child, path+'/'+str(index), arrays=True)
-def operand_observations(ledger, tools, *, infer=False):
+def _contrast_sources(ledger, tools, frontier):
+    # Compare like-named output paths from different immutable producers.
+    outputs = {}
+    for call in ledger[:frontier]:
+        version = call['tool_version']
+        if not call['success'] or not call['result_available'] or version not in tools:
+            continue
+        inputs = {value for _, value in _fields(call['arguments'], arrays=True)}
+        for path, value_hash in _fields(call['result']):
+            outputs.setdefault(path, {}).setdefault(version, []).append(
+                (_pointer(call['result'], path), value_hash, value_hash in inputs))
+    return outputs
+def _contrasts(ledger, tools, frontiers, index, target, schema, referenced):
+    if index not in frontiers:
+        return
+    frontier = frontiers[index]
+    if type(frontier) is not int or not 0 <= frontier <= index:
+        raise ValueError('Invalid operand decision frontier')
+    outputs = _contrast_sources(ledger, tools, frontier)
+    for field in schema['required']:
+        value = target['arguments'].get(field)
+        contract = schema['properties'][field]
+        if len(field) > 128 or '/'+_escape(field) in referenced or not _literal(value) or not _fits(value, contract):
+            continue
+        actual = canonical_hash(value)
+        for path, sources in outputs.items():
+            eligible = {version: items[0][1] for version, items in sources.items()
+                if len(items) == 1 and not items[0][2] and type(items[0][0]) is type(value)
+                and _fits(items[0][0], contract)}
+            for source, item in eligible.items():
+                if item != actual:
+                    continue
+                for rival, other in eligible.items():
+                    if rival != source:
+                        key = (target['tool_version'], source, path, field, rival)
+                        yield key, 'alias' if other == actual else 'separated'
+def operand_observations(ledger, tools, *, infer=False, frontiers=None):
     'Read explicit transfers and unique literal candidates from a successful episode.'
     known, contracts, links = {}, {}, set()
     available, candidates = {}, set()
-    for target in ledger:
+    for index, target in enumerate(ledger):
         validate_record(target)
         if target['call_id'] in known:
             raise ValueError('Duplicate operand call identity')
         version = target['tool_version']
-        if target['success'] and version in tools and (target['bindings'] or available):
+        if target['success'] and version in tools and (target['bindings'] or available or frontiers and index in frontiers):
             if version not in contracts:
                 spec = tools[version]
                 contracts[version] = function_schema(spec['code'], spec['name'])
@@ -182,7 +219,9 @@ def operand_observations(ledger, tools, *, infer=False):
                 if (source['tool_version'] in tools and field in schema['required']
                         and len(field) <= 128 and _fits(value, schema['properties'][field])):
                     links.add((version, source['tool_version'], binding['source_path'], field))
-            if infer:
+            if frontiers is not None:
+                candidates.update(_contrasts(ledger, tools, frontiers, index, target, schema, referenced))
+            elif infer:
                 for field in schema['required']:
                     value = target['arguments'].get(field)
                     if len(field) > 128 or '/'+_escape(field) in referenced or not _literal(value):
@@ -195,7 +234,7 @@ def operand_observations(ledger, tools, *, infer=False):
                         source, path = next(iter(sources))
                         candidates.add(((version, source, path, field), value_hash))
         known[target['call_id']] = target
-        if infer and target['success'] and target['result_available'] and version in tools:
+        if infer and frontiers is None and target['success'] and target['result_available'] and version in tools:
             inputs = {value for _, value in _fields(target['arguments'], arrays=True)}
             for path, value_hash in _fields(target['result']):
                 # Keep input echoes as competing sources, never as literal evidence.
@@ -214,8 +253,25 @@ def collect_operands(window, candidates, base):
             # Two unmatched witnesses share a base or a value and cover future comparisons.
             window.pop(link, None)
             window[link] = (*seen, (base, value))
+def collect_contrasts(window, candidates, base):
+    'Keep opposing observations only across different base questions.'
+    for link, state in candidates:
+        seen = window.get(link, ())
+        if seen is None or (base, state) in seen:
+            continue
+        if any(base != prior_base and state != prior_state for prior_base, prior_state in seen):
+            window[link] = None
+        elif len(seen) < 2:
+            window[link] = (*seen, (base, state))
+def _valid_witness(pair, contrast):
+    if (not isinstance(pair, list) or len(pair) != 2
+            or not isinstance(pair[0], str) or VERSION.fullmatch(pair[0]) is None):
+        return False
+    if contrast:
+        return pair[1] in ('alias', 'separated')
+    return isinstance(pair[1], str) and VERSION.fullmatch(pair[1]) is not None
 def validate_operands(memory, tools):
-    if not isinstance(memory, dict) or memory.get('format') not in (BINDINGS, LEGACY_BINDINGS, EXPOSED_BINDINGS):
+    if not isinstance(memory, dict) or memory.get('format') not in (CONTRAST_BINDINGS, BINDINGS, LEGACY_BINDINGS, EXPOSED_BINDINGS):
         raise ValueError('Malformed operand memory')
     tables = ('targets',) if memory['format'] == LEGACY_BINDINGS else ('targets', 'proposals', 'pending')
     if set(memory) != {'format', *tables}:
@@ -228,30 +284,32 @@ def validate_operands(memory, tools):
             if target not in tools or not isinstance(rows, list):
                 raise ValueError('Operand memory has an unknown target')
             for row in rows:
-                if (not isinstance(row, list) or len(row) != (4 if table == 'pending' else 3)
-                        or any(not isinstance(value, str) for value in row[:3])):
+                contrast = memory['format'] == CONTRAST_BINDINGS and table != 'targets'
+                fields = 4 if contrast else 3
+                if (not isinstance(row, list) or len(row) != fields+(table == 'pending')
+                        or any(not isinstance(value, str) for value in row[:fields])):
                     raise ValueError('Malformed operand link')
                 source, path, field = row[:3]
-                key = (target, source, path, field)
+                key = (target, *row[:fields])
                 if (source not in tools or len(path) > 1024 or (path and not path.startswith('/'))
-                        or re.search(r'~(?![01])', path) or not field.isidentifier() or len(field) > 128 or key in seen):
+                        or re.search(r'~(?![01])', path) or not field.isidentifier() or len(field) > 128
+                        or key in seen or key[:4] in seen
+                        or contrast and (row[3] == source or row[3] not in tools)):
                     raise ValueError('Invalid or duplicate operand link')
                 if table == 'pending':
-                    support = row[3]
+                    support = row[-1]
                     if (not isinstance(support, list) or not 1 <= len(support) <= 2
-                            or any(not isinstance(pair, list) or len(pair) != 2 or
-                                any(not isinstance(value, str) or VERSION.fullmatch(value) is None for value in pair)
-                                for pair in support)):
+                            or not all(_valid_witness(pair, contrast) for pair in support)):
                         raise ValueError('Malformed pending operand witnesses')
                     if len(support) == 2:
                         (base, value), (other_base, other_value) = support
                         if (base == other_base) == (value == other_value):
                             raise ValueError('Pending witnesses must share exactly one coordinate')
                 seen.add(key)
-def new_operands():
-    return dict(format=BINDINGS, targets={}, proposals={}, pending={})
+def new_operands(*, contrast=False):
+    return dict(format=CONTRAST_BINDINGS if contrast else BINDINGS, targets={}, proposals={}, pending={})
 def operand_proposals(memory):
-    if memory['format'] == BINDINGS:
+    if memory['format'] in (BINDINGS, CONTRAST_BINDINGS):
         return memory['proposals']
     proposals = memory.get('proposals', {})
     return {target: [*proposals.get(target, ()), *memory['targets'].get(target, ())]
@@ -259,36 +317,41 @@ def operand_proposals(memory):
 def _links(table):
     return {(target, *row) for target, rows in table.items() for row in rows}
 def operand_witnesses(memory):
-    return {(target, source, path, field): tuple(tuple(pair) for pair in support)
-        for target, rows in memory.get('pending', {}).items() for source, path, field, support in rows}
+    return {(target, *link): tuple(tuple(pair) for pair in support)
+        for target, rows in memory.get('pending', {}).items() for *link, support in rows}
 def _remember(table, links, limit):
     table = deepcopy(table)
-    for target, source, path, field in sorted(set(links)):
-        link = [source, path, field]
+    for target, *link in sorted(set(links)):
         existing = table.get(target, [])
         table[target] = ([item for item in existing if item != link]+[link])[-limit:]
     return table
 def publish_operands(memory, explicit, witnesses, limit):
-    targets = memory['targets'] if memory['format'] == BINDINGS else {}
+    targets = memory['targets'] if memory['format'] in (BINDINGS, CONTRAST_BINDINGS) else {}
     previous_proposals = operand_proposals(memory)
     known, proposed = _links(targets), _links(previous_proposals)
-    result = new_operands()
+    result = new_operands(contrast=memory['format'] == CONTRAST_BINDINGS)
     result['targets'] = _remember(targets, explicit, limit)
     confirmed = _links(result['targets'])
-    proposals = {link for link, support in witnesses.items() if support is None}-known-proposed-explicit
-    unused = {target: [row for row in rows if (target, *row) not in explicit]
+    proposals = {link for link, support in witnesses.items()
+        if support is None and link[:4] not in known | explicit}-proposed
+    unused = {target: [row for row in rows if (target, *row[:3]) not in explicit]
               for target, rows in previous_proposals.items()}
     result['proposals'] = _remember({target: rows[-limit:] for target, rows in unused.items() if rows},
         proposals, limit)
     retained_proposals = _links(result['proposals'])
     active = confirmed | retained_proposals | explicit
-    for (target, source, path, field), support in witnesses.items():
-        if support is not None and (target, source, path, field) not in active:
-            result['pending'].setdefault(target, []).append([source, path, field, [list(pair) for pair in support]])
+    for (target, *link), support in witnesses.items():
+        key = (target, *link)
+        if support is not None and key not in active and key[:4] not in active:
+            result['pending'].setdefault(target, []).append([*link, [list(pair) for pair in support]])
     result['pending'] = {target: rows[-limit:] for target, rows in result['pending'].items()}
     report = dict(new_literal_proposals=len(proposals & retained_proposals),
-        new_confirmed_links=len(confirmed-known), confirmed_proposals=len(confirmed & proposed),
+        new_confirmed_links=len(confirmed-known), confirmed_proposals=len(confirmed & {link[:4] for link in proposed}),
         proposals=len(retained_proposals), pending=sum(map(len, result['pending'].values())))
+    if result['format'] == CONTRAST_BINDINGS:
+        supports = [{state for _, state in row[-1]} for rows in result['pending'].values() for row in rows]
+        report['pending_contrasts'] = dict(alias_only=supports.count({'alias'}),
+            separated_only=supports.count({'separated'}), same_question=supports.count({'alias', 'separated'}))
     return result, report
 OPERAND_PROBE_FORMAT = 'evocond_operand_probe_v1'
 OPERAND_PROBE_MODES = ('withheld', 'confirmed', 'deployed')
@@ -485,7 +548,8 @@ def operands(memory, tools, schemas, ledger, *, allow_proposals=False):
     for call in ledger:
         if call['success'] and call['result_available'] and call['tool_version'] in tools:
             available.setdefault(call['tool_version'], []).append(call)
-    tables = [(memory['targets'], False)] if memory['format'] == BINDINGS else []
+    contrast = memory['format'] == CONTRAST_BINDINGS
+    tables = [(memory['targets'], False)] if memory['format'] in (BINDINGS, CONTRAST_BINDINGS) else []
     if allow_proposals:
         tables.append((operand_proposals(memory), True))
     hints = []
@@ -498,23 +562,37 @@ def operands(memory, tools, schemas, ledger, *, allow_proposals=False):
         blocked = set()
         for table, provisional in tables:
             choices = {}
-            for version, path, field in table.get(target, ()):
+            for version, path, field, *rivals in table.get(target, ()):
                 if field not in schema['required'] or field in blocked:
                     continue
-                for call in available.get(version, ()):
-                    try:
-                        value = _pointer(call['result'], path)
-                    except ModelToolInputError:
+                contract = schema['properties'][field]
+                def eligible(producer):
+                    for call in available.get(producer, ()):
+                        try:
+                            value = _pointer(call['result'], path)
+                        except ModelToolInputError:
+                            continue
+                        if not _fits(value, contract):
+                            continue
+                        digest = canonical_hash(value)
+                        if provisional and any(digest == item for _, item in _fields(call['arguments'], arrays=True)):
+                            continue
+                        yield call['call_id'], value, digest
+                sources = list(eligible(version))
+                if provisional and contrast:
+                    competitors = list(eligible(rivals[0]))
+                    if len(sources) != 1 or len(competitors) != 1:
                         continue
-                    if not _fits(value, schema['properties'][field]):
+                    _, value, digest = sources[0]
+                    _, other, other_digest = competitors[0]
+                    if not _literal(value) or type(value) is not type(other) or digest == other_digest:
                         continue
-                    key = canonical_hash(value)
-                    if provisional and any(key == item for _, item in _fields(call['arguments'], arrays=True)):
-                        continue
-                    choices.setdefault(field, {})[key] = {'call_id': call['call_id'], 'path': path}
+                for call_id, _, _ in sources:
+                    choices.setdefault(field, set()).add((call_id, path))
             field = next((field for field in schema['required'] if len(choices.get(field, ())) == 1), None)
             if field is not None:
-                hint = dict(tool=tool['name'], argument=field, value={REFERENCE: next(iter(choices[field].values()))})
+                call_id, path = next(iter(choices[field]))
+                hint = dict(tool=tool['name'], argument=field, value={REFERENCE: dict(call_id=call_id, path=path)})
                 if provisional:
                     hint['status'] = 'proposed'
                 hints.append(hint)

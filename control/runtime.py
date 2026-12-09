@@ -449,6 +449,9 @@ class Runtime:
         context["history"].append({"role": "user", "content": question})
         context["invocations"], context["selected_versions"] = [], {}
         context['calls'] = []
+        if 'operand_frontiers' in context:
+            context['operand_frontiers'] = {}
+            context.pop('operand_frontier', None)
         if self.collect_source_traces or self.source_cases:
             context['source_revised'] = True
             for key in ('source_trace_frontier', 'source_trace_consumers', 'source_shadow', 'source_anchor'):
@@ -469,8 +472,12 @@ class Runtime:
         if 'operand_counts' in context:
             selection = context['selection_cache'].get(context['assistant_turn'], {})
             context['operand_counts']['offered'] += len(selection.get('operand_hints', []))
-            if self.collect_source_traces and selection and not context.get('source_revised'):
-                context['source_trace_frontier'] = (context['assistant_turn'], len(context['calls']))
+            if selection:
+                frontier = (context['assistant_turn'], len(context['calls']))
+                if self.collect_source_traces and not context.get('source_revised'):
+                    context['source_trace_frontier'] = frontier
+                if 'operand_frontiers' in context:
+                    context['operand_frontier'] = frontier
             if self.operand_probe is not None:
                 for tier, receipt in selection.get('operand_opportunities', {}).items():
                     context['operand_opportunities'].setdefault(tier, receipt)
@@ -685,6 +692,10 @@ class Runtime:
                 relation_context=deepcopy(context.get('relation_context')))
             updates.update(plan=plan, invocations=context['invocations']+[invocation], calls=context['calls']+[record])
             case = self.source_cases.get(context['task_id']) if source_consumer else None
+            if source_consumer and 'operand_frontiers' in context:
+                turn, frontier = context.get('operand_frontier', (None, None))
+                if turn == context['assistant_turn']-1:
+                    updates['operand_frontiers'] = {**context['operand_frontiers'], len(context['calls']): frontier}
             if source_consumer and self.collect_source_traces and not context.get('source_revised'):
                 turn, frontier = context.get('source_trace_frontier', (None, None))
                 if turn == context['assistant_turn']-1:

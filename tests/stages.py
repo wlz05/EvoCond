@@ -205,7 +205,7 @@ class StageTests(unittest.TestCase):
                 else:
                     self.assertFalse(backend.replays)
     def test_literal_candidates_cross_windows_and_restart_without_becoming_confirmed(self):
-        for variant, batches in (('dataflow', 2), ('dataflow', 1), ('explicit', 1)):
+        for variant, batches in (('recurrence', 2), ('recurrence', 1), ('explicit', 1)):
             with self.subTest(variant=variant, batches=batches):
                 root = self.runtime.root/f'{variant}{batches}'
                 root.mkdir()
@@ -228,16 +228,16 @@ class StageTests(unittest.TestCase):
                         self.assertEqual(dispatcher.registry['operands']['proposals'], {})
                         if batches == 1:
                             snapshot = json.loads(json.dumps(runtime.snapshot()))
-                            self.assertEqual(bool(snapshot['registry']['operands']['pending']), variant == 'dataflow')
+                            self.assertEqual(bool(snapshot['registry']['operands']['pending']), variant == 'recurrence')
                             dispatcher = dispatcher_class()(config['registry_path'], Backend())
                             runtime = Runtime(config, dispatcher, encoder=Encoder())
                             runtime.restore(snapshot)
-                expected = {target: [[source, '/value', 'x']]} if variant == 'dataflow' else {}
+                expected = {target: [[source, '/value', 'x']]} if variant == 'recurrence' else {}
                 self.assertEqual(dispatcher.registry['operands']['targets'], {})
                 self.assertEqual(dispatcher.registry['operands']['proposals'], expected)
                 report = json.loads((root/'phases/phase1.json').read_text(encoding='utf-8'))
                 self.assertEqual(report['operand_memory']['references'], 0)
-                self.assertEqual(report['operand_memory']['new_literal_proposals'], int(variant == 'dataflow'))
+                self.assertEqual(report['operand_memory']['new_literal_proposals'], int(variant == 'recurrence'))
                 self.assertEqual(report['operand_memory']['new_confirmed_links'], 0)
                 self.assertEqual(runtime.engine.operand_window, (set(), {}))
 

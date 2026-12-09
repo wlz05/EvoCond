@@ -5,7 +5,7 @@
 from copy import deepcopy
 import unittest
 from control.isolation import ModelToolInputError, canonical_hash
-from control.evidence import (EXPOSED_BINDINGS, LEGACY_BINDINGS, REFERENCE, call_record, collect_operands, new_operands,
+from control.evidence import (EXPOSED_BINDINGS, LEGACY_BINDINGS, REFERENCE, call_record, collect_contrasts, collect_operands, new_operands,
     operand_observations, operand_witnesses, operands, publish_operands, reference_parameters,
     resolve_arguments, transition_feedback, validate_operands, validate_record)
 def reference(call_id="call1", path="/value"):
@@ -117,6 +117,8 @@ class TransitionTests(unittest.TestCase):
         self.assertEqual(operands(memory, tools, visible, []), [])
         self.assertEqual(operands(memory, tools, [], [live]), [])
         self.assertEqual(operands(memory, tools, visible, [first, live]), [])
+        repeat = call_record('repeat', 'producer', 'a'*64, True, {}, first['result'])
+        self.assertEqual(operands(memory, tools, visible, [first, repeat]), [])
         wrong = call_record('wrong', 'producer', 'a'*64, True, {}, {'value': True})
         self.assertEqual(operands(memory, tools, visible, [wrong]), [])
 
@@ -205,6 +207,39 @@ class TransitionTests(unittest.TestCase):
         memory, report = publish_operands(new_operands(), set(), pending, 2)
         self.assertEqual(list(operand_witnesses(memory)), links[1:])
         self.assertEqual(report['pending'], 2)
+    def test_contrast_requires_distinct_questions_and_predecision_rivals(self):
+        first, rival, target = 'a'*64, 'b'*64, 'c'*64
+        base, later = 'd'*64, 'e'*64
+        tools = {first: {}, rival: {}, target: dict(name='consume', code='def consume(x: int):\n    return x')}
+        visible = [dict(name='consume', tool_version=target)]
+        def ledger(value, alternative):
+            return [call_record('one', 'first', first, True, {'requested': value-1}, {'value': value}),
+                call_record('two', 'rival', rival, True, {'requested': value-1}, {'value': alternative}),
+                call_record('end', 'consume', target, True, {'x': value}, None)]
+        aliases, repeated, split = ledger(17, 17), ledger(42, 42), ledger(42, 37)
+        key = (target, first, '/value', 'x', rival)
+        def candidates(calls, frontier):
+            return operand_observations(calls, tools, infer=True, frontiers={2: frontier})[1]
+        self.assertEqual(candidates(split, 1), [])
+        self.assertEqual(candidates(split, 2), [(key, 'separated')])
+        memory = new_operands(contrast=True)
+        pending = {}
+        collect_contrasts(pending, candidates(aliases, 2), base)
+        collect_contrasts(pending, candidates(repeated, 2), later)
+        checkpoint, _ = publish_operands(memory, set(), pending, 4)
+        validate_operands(checkpoint, tools)
+        self.assertEqual(checkpoint['proposals'], {})
+        pending = operand_witnesses(checkpoint)
+        collect_contrasts(pending, candidates(split, 2), base)
+        self.assertIsNotNone(pending[key])
+        collect_contrasts(pending, candidates(split, 2), later)
+        checkpoint, _ = publish_operands(checkpoint, set(), pending, 4)
+        validate_operands(checkpoint, tools)
+        self.assertEqual(checkpoint['proposals'], {target: [[first, '/value', 'x', rival]]})
+        self.assertEqual(operands(checkpoint, tools, visible, aliases[:2], allow_proposals=True), [])
+        self.assertEqual(operands(checkpoint, tools, visible, split[:1], allow_proposals=True), [])
+        hint, = operands(checkpoint, tools, visible, split[:2], allow_proposals=True)
+        self.assertEqual(hint['value'], reference('one'))
 
     def test_previous_confirmation_without_exposure_receipt_is_a_proposal(self):
         tools = {'a'*64: {}, 'b'*64: dict(name='consumer', code='def consumer(x: int):\n    return x')}
