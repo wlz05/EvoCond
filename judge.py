@@ -193,8 +193,9 @@ def arm_names(manifest):
             raise ValueError('Legacy judge requires all three arms')
         return ARMS
     arms = manifest.get('arms')
-    if manifest.get('format') != STUDY_FORMAT or not isinstance(arms, dict) or not 2 <= len(arms) <= 32:
-        raise ValueError('Study judge requires two to thirty-two named conditions')
+    if manifest.get('format') != STUDY_FORMAT or not isinstance(arms, dict) or not (
+            2 <= len(arms) <= 32 or set(arms) == {'withheld'} and manifest.get('split') == 'validation'):
+        raise ValueError('Study scoring needs paired arms or a single withheld validation export')
     if any(not isinstance(name, str) or not re.fullmatch('[a-z][a-z0-9_-]{0,40}', name) for name in arms):
         raise ValueError('Invalid study condition label')
     if type(manifest.get('samples_per_question')) is not int or manifest['samples_per_question'] != 1:
@@ -393,7 +394,8 @@ def run(manifest_path: Path, official_root: Path, model: Path, output: Path | No
         if sum(item["success"] for item in scored[arm]) != row["correct"]:
             raise RuntimeError("Per-question replay disagrees with author aggregate")
         _write(output / f"{arm}_scores.json", scored[arm])
-    result["paired"] = paired_summary(scored)
+    if len(scored) > 1:
+        result["paired"] = paired_summary(scored)
     unchanged(manifest_path, official_root, protocol)
     result["complete"] = True
     _write(output / "judge_report.json", result)

@@ -353,7 +353,7 @@ def operand_scores(folder, attempts):
         by_question = indexed(read_object(folder/f'{mode}_scores.json'), 'question_sha256')
         answers = attempt['answers']
         if by_question.keys() != answers.keys() or any(
-                row.get('sample_index') != 0 or row.get('output_sha256') != text_hash(answers[key]['output'])
+                type(row.get('success')) is not bool or row.get('sample_index') != 0 or row.get('output_sha256') != text_hash(answers[key]['output'])
                 for key, row in by_question.items()):
             raise ValueError('Judge scores differ from the executed operand outputs')
         if sum(row['success'] is True for row in by_question.values()) != report['arms'][mode]['correct']:
@@ -618,14 +618,20 @@ def choice_input(case, receipt):
             if canonical_hash(candidate['arguments']) == receipt['cells'][arm]['arguments_sha256']), None))
     if set(labels) != set(SOURCE_ARMS):
         raise ValueError('Source choice candidates differ from the executed replay pair')
+    ids = [call['call_id'] for call in data['prefix']]
+    if len(ids) != len(set(ids)):
+        raise ValueError('A choice prefix cannot repeat an invocation identity')
     for candidate, arm in zip(data['candidates'], labels):
         spec = case[arm]
         prior = [call for call in data['prefix'] if call['tool_version'] == spec['tool_version']]
         if (len(prior) < spec['occurrence'] or candidate['version'] != spec['tool_version']
                 or candidate['source'] != dict(call_id=prior[spec['occurrence']-1]['call_id'], path=spec['path'])):
             raise ValueError('Source choice does not reference the sealed earlier invocation')
+    latest = max(range(2), key=lambda index: ids.index(data['candidates'][index]['source']['call_id']))
+    if labels[latest] != receipt['recency'] and data['candidates'][0]['source']['call_id'] != data['candidates'][1]['source']['call_id']:
+        raise ValueError('Recorded source recency disagrees with the frozen invocation order')
     return data, labels, votes
-def witness_families(calibration, scores, tools):
+def witness_families(calibration, scores, tools, *, ordered_pool=None):
     'Extract the same literal witnesses used by the live memory writer.'
     families = defaultdict(lambda: defaultdict(set))
     for task, episode in calibration['episodes'].items():
@@ -633,7 +639,10 @@ def witness_families(calibration, scores, tools):
             continue
         trace = episode.get('source_trace')
         frontiers = trace_frontiers(trace)
-        _, observations = evidence.operand_observations(trace['calls'], tools, frontiers=frontiers)
+        orders = {} if ordered_pool is not None else None
+        _, observations = evidence.operand_observations(trace['calls'], tools, frontiers=frontiers, orders=orders)
+        if ordered_pool is not None:
+            evidence.record_witnesses(ordered_pool, observations, task, orders)
         for (target, source, path, slot, rival), state in observations:
             family = (target, path, slot, *sorted((source, rival)))
             families[family][task].add(None if state == 'alias' else source)
@@ -660,7 +669,59 @@ def witness_verdict(memory, tools, data, labels):
     choice = hints[0]['value'][evidence.REFERENCE] if hints else None
     label = next((label for item, label in zip(data['candidates'], labels) if item['source'] == choice), None)
     return 'abstain' if label is None else 'correct' if label == 'correct' else 'wrong'
-def witness_comparison(calibration_folder, test_folder, judge, checkpoint):
+def order_panel(pool, banks, tools, test, cases):
+    decisions, strata = {}, defaultdict(dict)
+    rules = banks['consensus']['role_rules']
+    retained = {canonical_hash([target, path, slot, left, right])
+        for target, rows in rules.items() for left, path, slot, right, _, _ in rows}
+    for task, case in sorted(cases.items()):
+        receipt = test['episodes'][task]['source_substitution']
+        if receipt['status'] != 'sensitive':
+            continue
+        data, labels, _ = choice_input(case, receipt)
+        a, b = sorted(data['candidates'], key=lambda item: item['version'])
+        choices = {arm: witness_verdict(bank, tools, data, labels) for arm, bank in banks.items()}
+        choices['latest'] = ('abstain' if a['source']['call_id'] == b['source']['call_id'] else
+            'correct' if receipt['recency'] == 'correct' else 'wrong')
+        key, order, stratum = None, None, 'outside_pair'
+        if a['version'] != b['version'] and a['source']['path'] == b['source']['path']:
+            key = canonical_hash([data['consumer'], a['source']['path'], data['slot'], a['version'], b['version']])
+            stratum = 'no_trained_rule'
+            if key in retained:
+                ids = [call['call_id'] for call in data['prefix']]
+                order = int(ids.index(a['source']['call_id']) > ids.index(b['source']['call_id']))
+                codes = {code for events in pool[key]['orders'].values() for code in events}
+                seen = {code//2 for code in codes}
+                _, votes = evidence.order_predictions(codes)
+                if votes == [None, None]:
+                    stratum = 'contradiction'
+                elif len(seen) == 1:
+                    stratum = 'same_order' if order in seen else 'reversed_order'
+                else:
+                    stratum = 'both_fixed' if votes[0] == votes[1] else 'both_positional'
+        decisions[task] = dict(family_sha256=key, earlier_index=order, stratum=stratum, choices=choices)
+        strata[stratum][task] = choices
+    def summarize(rows):
+        return dict(questions=len(rows), decisions={arm: dict(Counter(row[arm] for row in rows.values()))
+            for arm in (*evidence.ROLE_ARMS, 'latest')})
+    entire = {task: row['choices'] for task, row in decisions.items()}
+    by_family = defaultdict(lambda: defaultdict(list))
+    for row in decisions.values():
+        if row['earlier_index'] is not None:
+            by_family[row['family_sha256']][row['earlier_index']].append(row['choices'])
+    crossed = [groups for groups in by_family.values() if set(groups) == {0, 1}]
+    balanced = {arm: {end: sum(sum(sum(row[arm] == end for row in cell)/len(cell)
+        for cell in groups.values())/2 for groups in crossed)/len(crossed)
+        for end in ('correct', 'wrong', 'abstain')} for arm in (*evidence.ROLE_ARMS, 'latest')} if crossed else None
+    paired = {end: paired_summary({arm: [dict(question_sha256=task, sample_index=0, success=row[arm] == end)
+        for task, row in entire.items()] for arm in (*evidence.ROLE_ARMS, 'latest')})
+        for end in ('correct', 'wrong')} if entire else {}
+    return dict(questions=len(test['episodes']), reviewed=len(cases), replay_status=dict(Counter(
+        test['episodes'][task]['source_substitution']['status'] for task in cases)), sensitive=summarize(entire),
+        by_order={key: summarize(rows) for key, rows in sorted(strata.items())}, paired=paired, cases=decisions,
+        balanced_test_orders=dict(families=len(crossed), eligible_test_families=len(by_family),
+            questions=sum(len(cell) for groups in crossed for cell in groups.values()), mean=balanced))
+def witness_comparison(calibration_folder, test_folder, judge, checkpoint, *, ordered=False):
     from control.runtime import verify_checkpoint
     calibration = operand_attempt(calibration_folder, 'withheld')
     test, cases = source_attempt(test_folder)
@@ -673,8 +734,19 @@ def witness_comparison(calibration_folder, test_folder, judge, checkpoint):
         raise ValueError('Use separate validation traces and test choices from the same frozen checkpoint and environment')
     verify_checkpoint(checkpoint, full=False)
     source_report(test, cases)
-    tools = read_object(checkpoint/'method_runtime/runtime.json')['registry']['semantic']
+    state = read_object(checkpoint/'method_runtime/runtime.json')
+    tools = state['registry']['semantic']
     scores = operand_scores(judge, {'withheld': calibration})['withheld']
+    if ordered:
+        pool = {}
+        witness_families(calibration, scores, tools, ordered_pool=pool)
+        evidence.validate_witness_pool(pool)
+        banks, support = evidence.fit_role_banks(evidence.new_operands(contrast=True), pool, state['contextual']['options']['limit'])
+        return dict(format='evocond_order_transfer_v1', calibration=a, test=b, support=support,
+            calibration_questions=len(scores), calibration_successes=sum(row['success'] is True for row in scores.values()),
+            calibration_outcomes_sha256=calibration['complete']['outcomes_sha256'], calibration_judge_sha256=file_digest(judge/'judge_protocol.json'),
+            test_outcomes_sha256=test['complete']['outcomes_sha256'], pool_sha256=canonical_hash(pool),
+            **order_panel(pool, banks, tools, test, cases))
     families = witness_families(calibration, scores, tools)
     coverage = Counter(scheduled=len(cases), test_questions=len(test['episodes']), calibration_questions=len(scores),
         calibration_successes=sum(row['success'] is True for row in scores.values()), calibration_families=len(families))
@@ -736,9 +808,14 @@ def witness_deployment_report(folders, replay_folder, judge, checkpoint):
             or canonical_hash(pool) != shared['witness_pool_sha256']
             or trained['options']['horizon_steps']-1 != shared['witness_tool_budget']):
         raise ValueError('The test controls must identify the published matched training study')
-    banks, support = evidence.fit_witness_banks(memory, pool, trained['options']['limit'])
+    ordered = set(folders) == set(evidence.ROLE_ARMS)
+    arms = evidence.ROLE_ARMS if ordered else evidence.WITNESS_ARMS
+    if set(folders) != set(arms):
+        raise ValueError('Compare one matched pair of evidence policies')
+    fit = evidence.fit_role_banks if ordered else evidence.fit_witness_banks
+    banks, support = fit(memory, pool, trained['options']['limit'])
     bank_hashes = {arm: canonical_hash(bank) for arm, bank in banks.items()}
-    if bank_hashes != trained['witness_bank_hashes']:
+    if any(digest != trained['witness_bank_hashes'].get(arm) for arm, digest in bank_hashes.items()):
         raise ValueError('The test was not prepared from the paired training publication')
     records, usage = {}, {}
     for arm, attempt in attempts.items():
@@ -763,24 +840,37 @@ def witness_deployment_report(folders, replay_folder, judge, checkpoint):
             matched_hints=sum(row['operand_usage']['matched_hints'] for row in attempt['episodes'].values()))
     scores = operand_scores(judge, attempts)
     sensitive = {}
-    for task, case in sorted(cases.items()):
-        receipt = replay['episodes'][task]['source_substitution']
-        if receipt['status'] == 'sensitive':
-            data, labels, _ = choice_input(case, receipt)
-            sensitive[task] = {arm: witness_verdict(bank, tools, data, labels) for arm, bank in banks.items()}
-    result = dict(format='evocond_witness_deployment_v1', controls=shared, bank_hashes=bank_hashes,
+    if ordered:
+        panel = order_panel(pool, banks, tools, replay, cases)
+        sensitive = {task: row['choices'] for task, row in panel['cases'].items()}
+    else:
+        for task, case in sorted(cases.items()):
+            receipt = replay['episodes'][task]['source_substitution']
+            if receipt['status'] == 'sensitive':
+                data, labels, _ = choice_input(case, receipt)
+                sensitive[task] = {arm: witness_verdict(bank, tools, data, labels) for arm, bank in banks.items()}
+    result = dict(format='evocond_order_deployment_v1' if ordered else 'evocond_witness_deployment_v1', controls=shared, bank_hashes=bank_hashes,
         training=trained['witness_totals'], support=support, questions=len(subjects), reviewed=len(cases),
         replay_sensitive=len(sensitive), usage=usage, task_success=paired_summary({arm: [rows[task] for task in subjects]
             for arm, rows in scores.items()}), fixed_prefix_choices={arm: Counter(row[arm] for row in sensitive.values()) for arm in records},
         realized_slots={arm: Counter(rows[task]['result'] for task in cases) for arm, rows in records.items()},
         realized_predicates={arm: Counter(rows[task]['oracle'] for task in cases) for arm, rows in records.items()})
+    if ordered:
+        result['order_panel'] = panel
+        strata = defaultdict(list)
+        for task, row in panel['cases'].items():
+            strata[row['stratum']].append(task)
+        result['task_outcomes_by_order'] = {key: dict(questions=len(tasks), rescued=sum(
+            scores[arms[1]][task]['success'] and not scores[arms[0]][task]['success'] for task in tasks),
+            harmed=sum(scores[arms[0]][task]['success'] and not scores[arms[1]][task]['success'] for task in tasks))
+            for key, tasks in sorted(strata.items())}
     if sensitive:
         result['sensitive_task_success'] = paired_summary({arm: [rows[task] for task in sensitive] for arm, rows in scores.items()})
         result['fixed_prefix_comparisons'] = {end: paired_summary({arm: [dict(question_sha256=task,
             sample_index=0, success=row[arm] == end) for task, row in sensitive.items()] for arm in records})
             for end in ('correct', 'wrong')}
         result['joint_transitions'] = Counter(
-            f"{row['alias']}_to_{row['separated']}|{int(scores['alias'][task]['success'])}_to_{int(scores['separated'][task]['success'])}"
+            f"{row[arms[0]]}_to_{row[arms[1]]}|{int(scores[arms[0]][task]['success'])}_to_{int(scores[arms[1]][task]['success'])}"
             for task, row in sensitive.items())
     return result
 def catalogue_graph(path):
@@ -921,7 +1011,8 @@ def score_checkpoint(checkpoint, output, panels, edges, scorer):
             context=scorer['context'], margin=scorer['score_margin']))
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('kind', choices=('events', 'paired', 'operands', 'sources', 'mine', 'seal', 'choices', 'lookup', 'witnesses', 'witnessfinal'))
+    pilots, deployments = ('witnesses', 'orderpilot'), ('witnessfinal', 'orderfinal')
+    parser.add_argument('kind', choices=('events', 'paired', 'operands', 'sources', 'mine', 'seal', 'choices', 'lookup', *pilots, *deployments))
     parser.add_argument('--input', type=Path, required=True)
     parser.add_argument('--against', type=Path)
     parser.add_argument('--source-replay', type=Path)
@@ -952,11 +1043,11 @@ def main(argv=None):
     if args.kind != 'choices' and any(getattr(args, name) is not None for name in
             ('graph', 'tensor_parallel', 'context', 'score_margin')):
         parser.error('Scorer options require the choices command')
-    if args.checkpoint is not None and args.kind not in ('choices', 'witnesses', 'witnessfinal'):
+    if args.checkpoint is not None and args.kind not in ('choices', *pilots, *deployments):
         parser.error('--checkpoint requires a source choice or witness comparison')
-    if (args.against is not None) != (args.kind in ('witnesses', 'witnessfinal')):
+    if (args.against is not None) != (args.kind in (*pilots, *deployments)):
         parser.error('--against specifies the comparison attempt for a witness study')
-    if (args.source_replay is not None) != (args.kind == 'witnessfinal'):
+    if (args.source_replay is not None) != (args.kind in deployments):
         parser.error('--source-replay specifies the completed hints-withheld test substitution')
     if (args.guided is not None) != (args.kind == 'lookup'):
         parser.error('Pass --guided only with a lookup comparison')
@@ -970,14 +1061,15 @@ def main(argv=None):
         if args.confirmed is not None or args.deployed is not None:
             parser.error('Lookup comparison uses --input and --guided')
         report = lookup_comparison(args.input, args.guided, args.judge, reminder=args.reminder, route=args.route)
-    elif args.kind == 'witnesses':
+    elif args.kind in pilots:
         if args.checkpoint is None or args.judge is None or args.confirmed is not None or args.deployed is not None:
             parser.error('Witnesses require a checkpoint and the validation judge directory')
-        report = witness_comparison(args.input, args.against, args.judge, args.checkpoint)
-    elif args.kind == 'witnessfinal':
+        report = witness_comparison(args.input, args.against, args.judge, args.checkpoint, ordered=args.kind == 'orderpilot')
+    elif args.kind in deployments:
         if args.checkpoint is None or args.judge is None or args.confirmed is not None or args.deployed is not None:
             parser.error('Final witness evaluation requires the paired checkpoint and test judge directory')
-        report = witness_deployment_report(dict(alias=args.input, separated=args.against), args.source_replay,
+        arms = evidence.ROLE_ARMS if args.kind == 'orderfinal' else evidence.WITNESS_ARMS
+        report = witness_deployment_report(dict(zip(arms, (args.input, args.against))), args.source_replay,
             args.judge, args.checkpoint)
     else:
         if args.confirmed is not None or args.deployed is not None or args.judge is not None:
