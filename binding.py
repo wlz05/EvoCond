@@ -643,6 +643,7 @@ def witness_families(calibration, scores, tools, *, ordered_pool=None):
         _, observations = evidence.operand_observations(trace['calls'], tools, frontiers=frontiers, orders=orders)
         if ordered_pool is not None:
             evidence.record_witnesses(ordered_pool, observations, task, orders)
+            continue
         for (target, source, path, slot, rival), state in observations:
             family = (target, path, slot, *sorted((source, rival)))
             families[family][task].add(None if state == 'alias' else source)

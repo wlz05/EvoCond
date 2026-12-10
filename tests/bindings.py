@@ -316,6 +316,42 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(sample['mixed_questions'], 1)
         self.assertTrue(sample['competing_directions'])
         self.assertIsNone(audit_script.witness_banks(family, {common: {None, right}, repeat: {None}, split: {right}}))
+    def test_order_panel_separates_invocation_order_from_candidate_order(self):
+        from control import evidence
+        left, right, target = (v*64 for v in 'abc')
+        tools = {left: {}, right: {}, target: dict(name='consume', code='def consume(x: int):\n    return x')}
+        pair = (target, left, '/id', 'x', right)
+        pool = {}
+        for task in ('d'*64, 'e'*64):
+            evidence.record_witnesses(pool, [(pair, 'separated')], task, {pair: {left}})
+        banks, _ = evidence.fit_role_banks(evidence.new_operands(contrast=True), pool, 5)
+        a = call_record('z', 'left', left, True, {}, {'id': 7})
+        b = call_record('a', 'right', right, True, {}, {'id': 8})
+        episodes, cases = {}, {}
+        for index, prefix in enumerate(([a, b], [a, b], [b, a])):
+            task = f'{index:064x}'
+            correct, other = prefix
+            case = dict(consumer=dict(tool_version=target, argument='x'),
+                decision=dict(other_arguments_sha256=evidence.canonical_hash({})))
+            candidates, cells = [], {}
+            for arm, call in (('decoy', other), ('correct', correct)):
+                version = call['tool_version']
+                args = dict(x=call['result']['id'])
+                case[arm] = dict(tool_version=version, occurrence=1, path='/id')
+                cells[arm] = dict(arguments_sha256=evidence.canonical_hash(args))
+                candidates.append(dict(source=dict(call_id=call['call_id'], path='/id'), version=version, arguments=args))
+            data = dict(consumer=target, consumer_name='consume', slot='x', prefix=prefix, history=[], catalog={}, candidates=candidates)
+            packet = dict(data=data, sha256=evidence.canonical_hash(data), votes=dict(recurrence=None, evocond=None))
+            episodes[task] = dict(source_substitution=dict(status='sensitive', recency='decoy', choice=packet, cells=cells))
+            cases[task] = case
+        panel = audit_script.order_panel(pool, banks, tools, dict(episodes=episodes), cases)
+        self.assertEqual(panel['by_order']['same_order']['questions'], 2)
+        self.assertEqual(panel['by_order']['reversed_order']['decisions']['consensus'], {'abstain': 1})
+        self.assertEqual(panel['balanced_test_orders']['families'], 1)
+        self.assertEqual(panel['balanced_test_orders']['mean']['identity']['wrong'], .5)
+        self.assertEqual(panel['balanced_test_orders']['mean']['consensus']['abstain'], .5)
+        cases.pop(task)
+        self.assertIsNone(audit_script.order_panel(pool, banks, tools, dict(episodes=episodes), cases)['balanced_test_orders']['mean'])
     def receipt(self, task='base'):
         controls = {k: 'a'*64 for k in ('policy_hash', 'prefix_hash', 'candidate_hash', 'environment_hash', 'budget_hash')}
         cells = {k: {'executed': True, 'success': k.endswith('rebind'), 'controls': deepcopy(controls),

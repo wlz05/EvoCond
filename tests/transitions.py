@@ -4,6 +4,7 @@
 'CPU tests of explicit data dependencies; no tool execution or model calls.'
 from copy import deepcopy
 import unittest
+from control import evidence
 from control.isolation import ModelToolInputError, canonical_hash
 from control.evidence import (EXPOSED_BINDINGS, LEGACY_BINDINGS, REFERENCE, call_record, collect_contrasts, collect_operands, new_operands,
     operand_observations, operand_witnesses, operands, publish_operands, reference_parameters,
@@ -247,6 +248,52 @@ class TransitionTests(unittest.TestCase):
         hint, = operands(checkpoint, tools, visible, split[:2], allow_proposals=True)
         self.assertEqual(hint['value'], reference('one'))
 
+    def test_rule_table_covers_every_two_source_history(self):
+        for subset in range(16):
+            codes = [code for code in range(4) if subset & (1 << code)]
+            by_order = [{code%2 for code in codes if code//2 == order} for order in range(2)]
+            winners = {code%2 for code in codes}
+            fixed = next(iter(winners)) if len(winners) == 1 else None
+            expected = [next(iter(cell)) if len(cell) == 1 else None for cell in by_order]
+            if any(len(cell) > 1 for cell in by_order):
+                expected = [None, None]
+            self.assertEqual(evidence.order_predictions(codes), ([fixed, fixed], expected))
+    def test_order_transfer_uses_only_prior_and_independent_questions(self):
+        left, right, target = ('a'*64, 'b'*64, 'c'*64)
+        tools = {left: {}, right: {}, target: dict(name='consume', code='def consume(x: int):\n    return x')}
+        schemas = [dict(name='consume', tool_version=target)]
+        a = call_record('z', 'left', left, True, {'id': 3}, {'value': 11})
+        b = call_record('a', 'right', right, True, {'id': 3}, {'value': 13})
+        pool = {}
+        def observe(prefix, value, base, frontier=2):
+            end = call_record('end', 'consume', target, True, {'x': value}, value)
+            orders = {}
+            _, candidates = operand_observations([*prefix, end], tools, orders=orders, frontiers={2: frontier})
+            evidence.record_witnesses(pool, candidates, base, orders)
+            evidence.validate_witness_pool(pool)
+        def hints(arm, prefix):
+            banks, _ = evidence.fit_role_banks(new_operands(contrast=True), pool, 8)
+            return [row['value'][REFERENCE]['call_id'] for row in operands(banks[arm], tools, schemas, prefix, allow_proposals=True)]
+        observe([a, b], 13, 'd'*64, frontier=1)
+        self.assertEqual(pool, {})
+        observe([a, b], 13, 'd'*64)
+        observe([a, b], 13, 'd'*64)
+        self.assertEqual(hints('consensus', [a, b]), [])
+        observe([a, b], 13, 'e'*64)
+        self.assertEqual(hints('consensus', [a, b]), ['a'])
+        self.assertEqual(hints('consensus', [b, a]), [])
+        self.assertEqual(hints('identity', [b, a]), ['a'])
+        observe([b, a], 11, 'f'*64)
+        self.assertEqual(hints('consensus', [b, a]), ['z'])
+        self.assertEqual(hints('identity', [a, b]), [])
+        duplicate = call_record('again', 'right', right, True, {'id': 9}, {'value': 21})
+        self.assertEqual(hints('consensus', [a, b, duplicate]), [])
+        observe([a, b], 11, 'f'*64)
+        self.assertEqual(hints('consensus', [b, a]), [])
+        corrupt = deepcopy(pool)
+        next(iter(corrupt.values()))['orders'].clear()
+        with self.assertRaises(ValueError):
+            evidence.validate_witness_pool(corrupt)
     def test_previous_confirmation_without_exposure_receipt_is_a_proposal(self):
         tools = {'a'*64: {}, 'b'*64: dict(name='consumer', code='def consumer(x: int):\n    return x')}
         previous = dict(format=EXPOSED_BINDINGS, targets={'b'*64: [['a'*64, '/value', 'x']]}, proposals={},

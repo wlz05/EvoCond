@@ -318,6 +318,12 @@ class StudyTests(unittest.TestCase):
         self.assertEqual(protocol['training_seed'], 42)
         with self.assertRaises(ValueError):
             judge.arm_names({**manifest, 'samples_per_question': 8})
+        calibration = dict(manifest, split='validation', arms={'withheld': manifest['arms']['searl']})
+        self.assertEqual(judge.arm_names(calibration), ('withheld',))
+        with self.assertRaises(ValueError):
+            judge.arm_names(dict(calibration, split='test'))
+        with self.assertRaises(ValueError):
+            judge.arm_names(dict(calibration, arms={'identity': manifest['arms']['searl']}))
 
     def result_manifest(self, root):
         reports = []

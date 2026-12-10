@@ -423,8 +423,10 @@ def record_witnesses(pool, candidates, base, orders=None):
         value = '' if state == 'alias' else source
         readings[base] = sorted({*readings.get(base, ()), value})
         if orders is not None and 'orders' in row and state == 'separated':
-            earlier = orders[(target, source, path, slot, rival)]
-            left, right = family[3:]
+            earlier = orders.get((target, source, path, slot, rival))
+            if not earlier or not set(earlier) <= {source, rival}:
+                raise ValueError('A separating witness needs the observed order of these two producers')
+            right = family[4]
             codes = {2*int(first == right)+int(source == right) for first in earlier}
             row['orders'][base] = sorted(codes.union(row['orders'].get(base, ())))
 def validate_witness_pool(pool):

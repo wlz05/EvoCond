@@ -287,8 +287,8 @@ class StageTests(unittest.TestCase):
         first, rival, consumer = (registry['aliases'][name] for name in ('add', 'report', 'format'))
         pool = {}
         pair = (consumer, first, '/value', 'x', rival)
-        for base, kind in (('a'*64, 'alias'), ('b'*64, 'alias'), ('c'*64, 'separated')):
-            evidence.record_witnesses(pool, [(pair, kind)], base)
+        for base, kind in (('a'*64, 'alias'), ('b'*64, 'alias'), ('c'*64, 'separated'), ('d'*64, 'separated')):
+            evidence.record_witnesses(pool, [(pair, kind)], base, {pair: {first}})
         case = dict(consumer=dict(tool_version=consumer, occurrence=1, argument='x'),
             correct=dict(tool_version=first, path='/value', occurrence=1),
             decoy=dict(tool_version=rival, path='/value', occurrence=1),
@@ -297,7 +297,7 @@ class StageTests(unittest.TestCase):
             decision=dict(prefix_sha256='d'*64, other_arguments_sha256=canonical_hash({'y': 1})))
         manifest = dict(format=SOURCE_PROBE_FORMAT, cases={task: case})
         config = dict(self.config, contextual=dict(self.config['contextual'], variant='witnesses', top_k=4, horizon_steps=4))
-        for arm in evidence.WITNESS_ARMS:
+        for arm in evidence.WITNESS_ARMS+evidence.ROLE_ARMS:
             folder = self.runtime.root/arm
             dispatcher = dispatcher_class()(folder/'registry.json', Backend(), initial_registry=registry)
             protocol = dict(format=OPERAND_PROBE_FORMAT, mode='deployed', split='test', witness_arm=arm,
@@ -308,6 +308,8 @@ class StageTests(unittest.TestCase):
                 operand_probe=protocol, source_manifest=manifest)
             runtime.engine.witness_pool = deepcopy(pool)
             banks, _ = evidence.fit_witness_banks(runtime.engine.registry['operands'], pool, runtime.engine.options['limit'])
+            roles, _ = evidence.fit_role_banks(runtime.engine.registry['operands'], pool, runtime.engine.options['limit'])
+            banks.update(roles)
             runtime.engine.witness_bank_hashes = {name: canonical_hash(bank) for name, bank in banks.items()}
             runtime.engine.freeze()
             runtime.engine.restore(runtime.engine.state())
@@ -318,7 +320,7 @@ class StageTests(unittest.TestCase):
             runtime.observe(episode, 'add', dict(value=7), success=True, version=first, arguments=inputs)
             runtime.observe(episode, 'report', dict(value=9), success=True, version=rival, arguments=inputs)
             hints = runtime.select(episode)['operand_hints']
-            self.assertEqual(bool(hints), arm == 'separated')
+            self.assertEqual(bool(hints), arm != 'alias')
             runtime.assistant(episode, 'Use the tool input')
             runtime.observe(episode, 'format', 8, success=True, version=consumer, arguments=dict(x=7, y=1), source_consumer=True)
             self.assertTrue(runtime.check(episode, 'format', {}, [])['blocked'])

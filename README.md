@@ -185,6 +185,45 @@ python -B binding.py witnessfinal --input "$alias_attempt" --against "$separated
 
 Score the two deployed answer exports as `alias` and `separated` in one test judge manifest. The two arms share the trained checkpoint, semantic tool list, and per-episode tool and generation limits. The report verifies the saved banks and scheduled questions, compares source choices on identical replay prefixes, and reports paired pass@1 on the complete split. It also gives joint choice and task transitions on the independently verified sensitive cases. The two deployed executions can take different paths after receiving their respective hints. Run the same procedure separately for each declared seed. [run.py](run.py) · [experiment.py](experiment.py) · [binding.py](binding.py)
 
+### Does a source rule survive a change in call order?
+
+Suppose billing always runs after shipping, and the consumer always uses the billing ID. Even when the two IDs differ, the history supports both "use billing" and "use the later result." A new question on which billing runs first distinguishes these predictions. The order here is the executor's ledger order. Reversing two descriptions in the prompt leaves it unchanged.
+
+Both `identity` and `consensus` learn from the same successful trajectories. A family fixes the consumer version, required slot, producer versions and output path. A separating observation records which producer ran earlier and which distinct value the consumer used. The learner considers families with such observations on at least two different questions. Equal returns, direct input echoes and repeated occurrences of a producer field supply no directional evidence. This comparison conditions on the observed argument matching one of the two values.
+
+| Training observations | Identity policy | Consensus policy |
+| --- | --- | --- |
+| A always ran last and supplied the value | Choose A in either order | Choose A in the observed order and abstain in the unobserved order |
+| Both orders occurred and A supplied the value in each | Choose A | Choose A |
+| Both orders occurred and the later call supplied the value in each | Abstain | Choose the later call |
+| The same order supports opposite sources | Abstain | Abstain |
+
+The four candidate rules select A, B, the earlier call, or the later call. Consensus issues a provisional reference when every rule consistent with training selects the same current call. The actor keeps control of the tool argument. Both deployments retain the same explicit references and use the same family capacity and call budget.
+
+**Existing traces.** Use the validation and test artifacts from the equal-count diagnostic above. A study judge manifest with a single `withheld` arm is accepted for validation. This pilot fits literal rules on successful validation questions and scores choices on untouched test prefixes without loading an actor.
+
+```bash
+python -B binding.py orderpilot --input "$validation_trace_attempt" --against "$test_source_attempt" \
+  --judge "$validation_judge" --checkpoint "$checkpoint" --output "$order_report" --run
+```
+
+**Full deployment.** Train the `witnesses` suite with this revision. Use its final checkpoint, hints-withheld source replay and sealed cases as above. The two additional banks are fitted at the training barriers. Checkpoints that lack producer order can supply raw traces for the pilot. Full deployment requires the published order-aware banks.
+
+```bash
+for arm in identity consensus; do
+  python -B experiment.py evaluate --root "$run_root" --arm teacher --resume "$checkpoint" \
+    --split test --allow-test --operand-probe deployed --source-probe "$cases" \
+    --witness-arm "$arm" --run || break
+done
+python -B binding.py orderfinal --input "$identity_attempt" --against "$consensus_attempt" \
+  --source-replay "$source_replay_attempt" --judge "$order_judge" --checkpoint "$checkpoint" \
+  --output "$order_final_report" --run
+```
+
+Score the two deployments together under judge arms `identity` and `consensus`. Read full-split paired pass@1 first. On replay-sensitive slots, the order panel reports correct choices, errors and abstentions alongside always choosing the latest result. The `reversed_order` group contains families seen in one training order and encountered in the opposite order at test time. The balanced summary gives equal weight to both observed test orders within a family, then equal weight to each family represented in both orders. Its mean is null if none qualify. These strata describe naturally occurring orders. A causal effect of changing order would require executing both admissible orders from the same initial state.
+
+### ToolGraph-style scoring protocol
+
 All three selectors receive the same two sources for one consumer slot. Recurrence and EvoCond apply their learned references to that pair. The ToolGraph-style $Q_{\mathrm{llm}}$ adapter reads the predecision history, prior results, tool contracts and the two resolved calls. It gives each call a 0–10 score in both candidate orders. Both passes must prefer the same source by `--score-margin` points (default 1). Ties, small margins and reversals are abstentions. Malformed scores or context overflow are counted separately. The report keeps missed and unaligned replays in the sealed-case denominator. For valid pairs, it reports correct, wrong and abstained choices separately on sensitive and interchangeable cases, plus per-question Recurrence-to-EvoCond transitions, paired accuracy intervals on sensitive cases and scorer cost.
 
 ToolGraph's paper describes catalog probes and a graph-derived action prior. The adapter uses the same neutral tool prior for both candidates since they call the same tool. By default, catalog evidence is the exact field-name relation. Pass `--graph` to add a separately prepared catalog with frozen schema or probe evidence. The JSON object has `format: evocond_toolgraph_catalog_v1` and an `edges` array. Each edge contains `source` and `consumer` tool version hashes, the source JSON Pointer `path`, consumer `argument`, `confidence` in `[0, 1]` and a short `evidence` string. Freeze the catalog and score margin before final test. The scorer input excludes the annotated label, expected result, natural consumer outcome and replay scores. [ToolGraph, §3.3 and §5](https://arxiv.org/html/2611.20569v1)
