@@ -158,15 +158,17 @@ def _fields(value, path='', *, arrays=False):
     elif isinstance(value, list) and arrays:
         for index, child in enumerate(value):
             yield from _fields(child, path+'/'+str(index), arrays=True)
-def _contrast_sources(ledger, tools, frontier):
+def _contrast_sources(ledger, tools, frontier, positions=None):
     # Compare like-named output paths from different immutable producers.
     outputs = {}
-    for call in ledger[:frontier]:
+    for index, call in enumerate(ledger[:frontier]):
         version = call['tool_version']
         if not call['success'] or not call['result_available'] or version not in tools:
             continue
         inputs = {value for _, value in _fields(call['arguments'], arrays=True)}
         for path, value_hash in _fields(call['result']):
+            if positions is not None:
+                positions[path, version] = index
             outputs.setdefault(path, {}).setdefault(version, []).append(
                 (_pointer(call['result'], path), value_hash, value_hash in inputs))
     return outputs
@@ -200,7 +202,7 @@ def _literal_links(target, schema, referenced, available):
         if len(sources) == 1 and None not in sources:
             source, path = next(iter(sources))
             yield (target['tool_version'], source, path, field), value_hash
-def operand_observations(ledger, tools, *, infer=False, frontiers=None, recurrence=None):
+def operand_observations(ledger, tools, *, infer=False, frontiers=None, recurrence=None, orders=None):
     'Read explicit transfers and unique literal candidates from a successful episode.'
     known, contracts, links = {}, {}, set()
     available, candidates = {}, set()
@@ -229,8 +231,14 @@ def operand_observations(ledger, tools, *, infer=False, frontiers=None, recurren
                 frontier = frontiers[index]
                 if type(frontier) is not int or not 0 <= frontier <= index:
                     raise ValueError('Invalid operand decision frontier')
-                outputs = _contrast_sources(ledger, tools, frontier)
-                candidates.update(_contrasts(outputs, target, schema, referenced))
+                positions = {} if orders is not None else None
+                outputs = _contrast_sources(ledger, tools, frontier, positions)
+                for key, state in _contrasts(outputs, target, schema, referenced):
+                    candidates.add((key, state))
+                    if orders is not None and state == 'separated':
+                        _, source, path, _, rival = key
+                        # Preserve the actual invocation order at this decision.
+                        orders.setdefault(key, set()).add(min((source, rival), key=lambda v: positions[path, v]))
                 if recurrence is not None:
                     literals = {}
                     for path, sources in outputs.items():
@@ -366,6 +374,7 @@ SOURCE_LOOKUP_MODES = ('control', 'reminder', 'route', 'guided')
 SOURCE_LOOKUP_RESULTS = ('correct', 'wrong', 'other', 'not_reached', 'decision_changed', 'revised')
 SOURCE_LOOKUP_ORACLES = ('passed', 'failed', 'execution_failed', 'unavailable', 'unscored')
 WITNESS_ARMS = ('alias', 'separated')
+ROLE_ARMS = ('identity', 'consensus')
 WITNESS_FAMILY_LIMIT = 2048
 WITNESS_QUESTION_LIMIT = 64
 def witness_selection(readings):
@@ -389,7 +398,7 @@ def witness_pair(family, winner, sample):
     separating = [(link, 'separated') for link in links if link[1] == winner]
     return {'alias': [(sample['common'], common), (sample['repeat'], common)],
         'separated': [(sample['common'], common), (sample['separating'], separating)]}
-def record_witnesses(pool, candidates, base):
+def record_witnesses(pool, candidates, base, orders=None):
     # Cap by stable keys so a dropped question cannot reappear with incomplete readings.
     for (target, source, path, slot, rival), state in candidates:
         family = [target, path, slot, *sorted((source, rival))]
@@ -399,19 +408,30 @@ def record_witnesses(pool, candidates, base):
             if key >= last:
                 continue
             del pool[last]
-        readings = pool.setdefault(key, dict(family=family, questions={}))['questions']
+        if key not in pool:
+            pool[key] = dict(family=family, questions={})
+            if orders is not None:
+                pool[key]['orders'] = {}
+        row = pool[key]
+        readings = row['questions']
         if base not in readings and len(readings) >= WITNESS_QUESTION_LIMIT:
             last = max(readings)
             if base >= last:
                 continue
             del readings[last]
+            row.get('orders', {}).pop(last, None)
         value = '' if state == 'alias' else source
         readings[base] = sorted({*readings.get(base, ()), value})
+        if orders is not None and 'orders' in row and state == 'separated':
+            earlier = orders[(target, source, path, slot, rival)]
+            left, right = family[3:]
+            codes = {2*int(first == right)+int(source == right) for first in earlier}
+            row['orders'][base] = sorted(codes.union(row['orders'].get(base, ())))
 def validate_witness_pool(pool):
     if not isinstance(pool, dict) or len(pool) > WITNESS_FAMILY_LIMIT:
         raise ValueError('Invalid bounded witness pool')
     for key, row in pool.items():
-        if not isinstance(row, dict) or set(row) != {'family', 'questions'}:
+        if not isinstance(row, dict) or set(row) not in ({'family', 'questions'}, {'family', 'questions', 'orders'}):
             raise ValueError('Invalid witness family record')
         family, questions = row['family'], row['questions']
         if (not isinstance(family, list) or len(family) != 5 or any(not isinstance(item, str) for item in family)
@@ -425,6 +445,44 @@ def validate_witness_pool(pool):
                     or not readings or any(value not in ('', family[3], family[4]) for value in readings)
                     or readings != sorted(set(readings))):
                 raise ValueError('Invalid per-question witness readings')
+        if 'orders' in row:
+            orders = row['orders']
+            expected = {base for base, values in questions.items() if any(values)}
+            if not isinstance(orders, dict) or orders.keys() != expected:
+                raise ValueError('Missing invocation order for a separating question')
+            for base, codes in orders.items():
+                if (not isinstance(codes, list) or not codes or any(type(code) is not int or not 0 <= code < 4 for code in codes)
+                        or codes != sorted(set(codes)) or {family[3+code%2] for code in codes} != set(questions[base])-{''}):
+                    raise ValueError('Ordered witness disagrees with its recorded source')
+def order_predictions(codes):
+    # Each rule maps the earlier producer (left or right) to the consumed producer.
+    rules = ((0, 0), (1, 1), (0, 1), (1, 0))
+    survivors = [rule for rule in rules if all(rule[code//2] == code%2 for code in codes)]
+    def consensus(plausible):
+        return [next(iter(votes)) if len(votes) == 1 else None
+            for votes in ({rule[i] for rule in plausible} for i in range(2))]
+    return consensus([rule for rule in survivors if rule[0] == rule[1]]), consensus(survivors)
+def fit_role_banks(memory, pool, limit):
+    banks = {arm: dict(memory, role_rules={}) for arm in ROLE_ARMS}
+    kept, qualified, crossed, inconsistent = {}, 0, 0, 0
+    for key, row in sorted(pool.items()):
+        if 'orders' not in row:
+            raise ValueError('This checkpoint lacks observed producer order; use an order-aware training run')
+        if len(row['orders']) < 2:
+            continue
+        qualified += 1
+        target, path, slot, left, right = row['family']
+        if kept.get(target, 0) >= limit:
+            continue
+        kept[target] = kept.get(target, 0)+1
+        codes = {code for events in row['orders'].values() for code in events}
+        identity, consensus = order_predictions(codes)
+        crossed += len({code//2 for code in codes}) == 2
+        inconsistent += consensus == [None, None]
+        for arm, votes in zip(ROLE_ARMS, (identity, consensus)):
+            banks[arm]['role_rules'].setdefault(target, []).append([left, path, slot, right, *votes])
+    return banks, dict(retained_families=len(pool), eligible_families=qualified, published_families=sum(kept.values()),
+        both_orders_seen=crossed, inconsistent_families=inconsistent, minimum_separating_questions=2)
 def fit_witness_banks(memory, pool, limit):
     windows = {arm: {} for arm in WITNESS_ARMS}
     matched, conflicts = 0, 0
@@ -472,7 +530,7 @@ def operand_probe(value):
             raise ValueError('Source choice capture requires a sealed source substitution attempt')
         fields.add('source_choices')
     if isinstance(value, dict) and 'witness_arm' in value:
-        if (value['witness_arm'] not in WITNESS_ARMS or 'source_cases_sha256' not in controls
+        if (value['witness_arm'] not in WITNESS_ARMS+ROLE_ARMS or 'source_cases_sha256' not in controls
                 or value.get('split') != 'test' or 'source_lookup' in value
                 or type(value.get('witness_tool_budget')) is not int or value['witness_tool_budget'] < 1):
             raise ValueError('Witness deployment requires sealed test cases and its common tool budget')
@@ -703,16 +761,20 @@ def operands(memory, tools, schemas, ledger, *, allow_proposals=False, slot=None
     tables = [(memory['targets'], False)] if memory['format'] in (BINDINGS, CONTRAST_BINDINGS) else []
     if allow_proposals:
         tables.append((operand_proposals(memory), True))
+    roles = memory.get('role_rules', {}) if allow_proposals else {}
+    indices = {call['call_id']: i for i, call in enumerate(ledger)} if roles else {}
     hints = []
     for tool in schemas:
         target = tool['tool_version']
-        if not any(target in table for table, _ in tables):
+        if target not in roles and not any(target in table for table, _ in tables):
             continue
         spec = tools[target]
         schema = function_schema(spec['code'], spec['name'])
         blocked = set()
         for table, provisional in tables:
             choices = {}
+            if provisional and target in roles:
+                choices = role_choices(roles[target], available, indices, schema, blocked, slot, locations)
             for version, path, field, *rivals in table.get(target, ()):
                 if field not in schema['required'] or field in blocked or (slot is not None and slot != field):
                     continue
@@ -742,7 +804,8 @@ def operands(memory, tools, schemas, ledger, *, allow_proposals=False, slot=None
                         continue
                 for call_id, _, _ in sources:
                     choices.setdefault(field, set()).add((call_id, path))
-            field = next((field for field in schema['required'] if len(choices.get(field, ())) == 1), None)
+            field = next((field for field in schema['required']
+                if len(choices.get(field, ())) == 1 and None not in choices[field]), None)
             if field is not None:
                 call_id, path = next(iter(choices[field]))
                 hint = dict(tool=tool['name'], argument=field, value={REFERENCE: dict(call_id=call_id, path=path)})
@@ -752,6 +815,37 @@ def operands(memory, tools, schemas, ledger, *, allow_proposals=False, slot=None
                 break
             blocked.update(choices)
     return hints
+def role_choices(rules, available, indices, schema, blocked, slot, locations):
+    choices, cache = {}, {}
+    def candidate(version, path):
+        if (version, path) not in cache:
+            found = []
+            for call in available.get(version, ()):
+                try:
+                    value = _pointer(call['result'], path)
+                except ModelToolInputError:
+                    continue
+                if _literal(value):
+                    found.append((call, value))
+            match = None
+            if len(found) == 1:
+                call, value = found[0]
+                digest = canonical_hash(value)
+                if (locations is None or (call['call_id'], path) in locations) and all(
+                        digest != item for _, item in _fields(call['arguments'], arrays=True)):
+                    match = call['call_id'], value, digest
+            cache[version, path] = match
+        return cache[version, path]
+    for left, path, field, right, on_left, on_right in rules:
+        if field not in schema['required'] or field in blocked or slot is not None and field != slot:
+            continue
+        a, b = candidate(left, path), candidate(right, path)
+        if (a is None or b is None or type(a[1]) is not type(b[1]) or a[2] == b[2]
+                or not all(_fits(item[1], schema['properties'][field]) for item in (a, b))):
+            continue
+        vote = on_left if indices[a[0]] < indices[b[0]] else on_right
+        choices.setdefault(field, set()).add(None if vote is None else ((a, b)[vote][0], path))
+    return choices
 def lookup_plan(memory, tools, schemas, ledger):
     'Find a fresh confirmed route from a shared input to an ambiguous slot.'
     if memory['format'] != CONTRAST_BINDINGS:

@@ -126,8 +126,9 @@ class Engine:
             base = self.registry['operands']
             if base['proposals']:
                 raise ValueError('Matched witness arms require a shared explicit-only bank')
-            banks, support = evidence.fit_witness_banks(base, self.witness_pool, self.options['limit'])
-            if {name: dynamic.digest(bank) for name, bank in banks.items()} != self.witness_bank_hashes:
+            fit = evidence.fit_role_banks if arm in evidence.ROLE_ARMS else evidence.fit_witness_banks
+            banks, support = fit(base, self.witness_pool, self.options['limit'])
+            if any(dynamic.digest(bank) != self.witness_bank_hashes.get(name) for name, bank in banks.items()):
                 raise ValueError('Rebuilt witness banks differ from the last training publication')
             bank = banks[arm]
             self.witness_deployment = bank, dict(bank_sha256=dynamic.digest(bank), support=support,
@@ -509,12 +510,13 @@ class Engine:
                     for row in rows:
                         if row['terminal_success'] and (not self.operand_inference or row['operand_policy']['allow_write']):
                             repeated = set() if recurrence else None
+                            orders = {} if self.witness_study else None
                             links, candidates = evidence.operand_observations(row['calls'],
                                 row['dispatcher'].registry['semantic'], infer=self.operand_inference,
-                                frontiers=row['operand_frontiers'] if contrast else None, recurrence=repeated)
+                                frontiers=row['operand_frontiers'] if contrast else None, recurrence=repeated, orders=orders)
                             explicit.update(links)
                             if self.witness_study:
-                                evidence.record_witnesses(pool, candidates, base)
+                                evidence.record_witnesses(pool, candidates, base, orders)
                             else:
                                 collect = evidence.collect_contrasts if contrast else evidence.collect_operands
                                 collect(witnesses, candidates, base)
@@ -548,6 +550,9 @@ class Engine:
             if self.witness_study:
                 banks, support = evidence.fit_witness_banks(registry['operands'], pool, self.options['limit'])
                 witness_fit = dict(bank_hashes={arm: dynamic.digest(bank) for arm, bank in banks.items()}, support=support)
+                if all('orders' in row for row in pool.values()):
+                    roles, witness_fit['order_support'] = evidence.fit_role_banks(registry['operands'], pool, self.options['limit'])
+                    witness_fit['bank_hashes'].update({arm: dynamic.digest(bank) for arm, bank in roles.items()})
         labels = [row for row in self.logs if row['snapshot'] == self.snapshot]
         report = dict(format=FORMAT, phase=self.phase, snapshot=self.snapshot, base_questions=len(groups), adoption_protocol=bandit.PROTOCOL,
             original_rollouts=len(training), interventions=sum(row['interventions'] for row in labels), base_observations=len(labels), extra_rollouts=0,
@@ -693,7 +698,8 @@ class Engine:
                     or totals['calls'] > totals['rollouts']*(self.options['horizon_steps']-1)):
                 raise ValueError('Invalid witness training rollout and tool totals')
             hashes = state.get('witness_bank_hashes')
-            if (not isinstance(hashes, dict) or (state['phase'] or hashes) and set(hashes) != set(evidence.WITNESS_ARMS)
+            supported = (set(evidence.WITNESS_ARMS), set(evidence.WITNESS_ARMS+evidence.ROLE_ARMS))
+            if (not isinstance(hashes, dict) or (state['phase'] or hashes) and set(hashes) not in supported
                     or any(not isinstance(value, str) or evidence.VERSION.fullmatch(value) is None for value in hashes.values())):
                 raise ValueError('Invalid published witness bank hashes')
             witness_identity.update(witness_sha256=dynamic.digest(state['witness_pool']), witness_totals=totals,
