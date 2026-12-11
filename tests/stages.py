@@ -297,7 +297,7 @@ class StageTests(unittest.TestCase):
             decision=dict(prefix_sha256='d'*64, other_arguments_sha256=canonical_hash({'y': 1})))
         manifest = dict(format=SOURCE_PROBE_FORMAT, cases={task: case})
         config = dict(self.config, contextual=dict(self.config['contextual'], variant='witnesses', top_k=4, horizon_steps=4))
-        for arm in evidence.WITNESS_ARMS+evidence.ROLE_ARMS:
+        for arm in evidence.WITNESS_ARMS+evidence.ORDER_ARMS:
             folder = self.runtime.root/arm
             dispatcher = dispatcher_class()(folder/'registry.json', Backend(), initial_registry=registry)
             protocol = dict(format=OPERAND_PROBE_FORMAT, mode='deployed', split='test', witness_arm=arm,
@@ -308,7 +308,7 @@ class StageTests(unittest.TestCase):
                 operand_probe=protocol, source_manifest=manifest)
             runtime.engine.witness_pool = deepcopy(pool)
             banks, _ = evidence.fit_witness_banks(runtime.engine.registry['operands'], pool, runtime.engine.options['limit'])
-            roles, _ = evidence.fit_role_banks(runtime.engine.registry['operands'], pool, runtime.engine.options['limit'])
+            roles, _ = evidence.fit_role_banks(runtime.engine.registry['operands'], pool, runtime.engine.options['limit'], conditional=True)
             banks.update(roles)
             runtime.engine.witness_bank_hashes = {name: canonical_hash(bank) for name, bank in banks.items()}
             runtime.engine.freeze()

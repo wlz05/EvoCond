@@ -375,6 +375,8 @@ SOURCE_LOOKUP_RESULTS = ('correct', 'wrong', 'other', 'not_reached', 'decision_c
 SOURCE_LOOKUP_ORACLES = ('passed', 'failed', 'execution_failed', 'unavailable', 'unscored')
 WITNESS_ARMS = ('alias', 'separated')
 ROLE_ARMS = ('identity', 'consensus')
+ORDER_ARMS = (*ROLE_ARMS, 'conditional')
+ORDER_SUPPORT_GRID = (1, 2, 4, 8)
 WITNESS_FAMILY_LIMIT = 2048
 WITNESS_QUESTION_LIMIT = 64
 def witness_selection(readings):
@@ -464,7 +466,23 @@ def order_predictions(codes):
         return [next(iter(votes)) if len(votes) == 1 else None
             for votes in ({rule[i] for rule in plausible} for i in range(2))]
     return consensus([rule for rule in survivors if rule[0] == rule[1]]), consensus(survivors)
-def fit_role_banks(memory, pool, limit):
+def conditional_order_banks(memory, pool, rules, minimums):
+    # Keep the same published families while varying independent support per order.
+    banks = {minimum: dict(memory, role_rules={}) for minimum in minimums}
+    for target, rows in rules.items():
+        for left, path, slot, right, _, _ in rows:
+            key = canonical_hash([target, path, slot, left, right])
+            observations = pool[key]['orders'].values()
+            cells = [{source: sum(2*order+source in codes for codes in observations) for source in range(2)}
+                for order in range(2)]
+            for minimum, bank in banks.items():
+                votes = []
+                for cell in cells:
+                    present = [source for source, count in cell.items() if count]
+                    votes.append(present[0] if len(present) == 1 and cell[present[0]] >= minimum else None)
+                bank['role_rules'].setdefault(target, []).append([left, path, slot, right, *votes])
+    return banks
+def fit_role_banks(memory, pool, limit, *, conditional=False):
     banks = {arm: dict(memory, role_rules={}) for arm in ROLE_ARMS}
     kept, qualified, crossed, inconsistent = {}, 0, 0, 0
     for key, row in sorted(pool.items()):
@@ -483,6 +501,8 @@ def fit_role_banks(memory, pool, limit):
         inconsistent += consensus == [None, None]
         for arm, votes in zip(ROLE_ARMS, (identity, consensus)):
             banks[arm]['role_rules'].setdefault(target, []).append([left, path, slot, right, *votes])
+    if conditional:
+        banks['conditional'] = conditional_order_banks(memory, pool, banks['consensus']['role_rules'], (2,))[2]
     return banks, dict(retained_families=len(pool), eligible_families=qualified, published_families=sum(kept.values()),
         both_orders_seen=crossed, inconsistent_families=inconsistent, minimum_separating_questions=2)
 def fit_witness_banks(memory, pool, limit):
@@ -532,7 +552,7 @@ def operand_probe(value):
             raise ValueError('Source choice capture requires a sealed source substitution attempt')
         fields.add('source_choices')
     if isinstance(value, dict) and 'witness_arm' in value:
-        if (value['witness_arm'] not in WITNESS_ARMS+ROLE_ARMS or 'source_cases_sha256' not in controls
+        if (value['witness_arm'] not in WITNESS_ARMS+ORDER_ARMS or 'source_cases_sha256' not in controls
                 or value.get('split') != 'test' or 'source_lookup' in value
                 or type(value.get('witness_tool_budget')) is not int or value['witness_tool_budget'] < 1):
             raise ValueError('Witness deployment requires sealed test cases and its common tool budget')

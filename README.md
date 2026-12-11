@@ -200,6 +200,17 @@ Both `identity` and `consensus` learn from the same successful trajectories. A f
 
 The four candidate rules select A, B, the earlier call, or the later call. Consensus issues a provisional reference when every rule consistent with training selects the same current call. The actor keeps control of the tool argument. Both deployments retain the same explicit references and use the same family capacity and call budget.
 
+### Scope of conflicting evidence
+
+The four rules cover all deterministic mappings from two observed orders to two sources. A conflict in one order rules out every complete mapping. The `conditional` bank learns a separate decision for each order. It offers a reference when at least two distinct successful training questions in the current order support the same source and all recorded separating outcomes in that order agree. Repeating a question leaves the support for each source unchanged. A question with opposite outcomes in a given order records a conflict there. The other order retains its own evidence. Recommendations remain provisional because future tasks can differ within either order.
+
+| Comparison | Question |
+| --- | --- |
+| `identity` vs `consensus` | What changes when an order-specific decision can replace an unconditional source? |
+| `consensus` vs `min1` | Does confining a conflict to its observed order recover useful guidance? Both use the same eligible families and can act on one separating question in the current order. |
+| `min1` vs `min2`, `min4`, `min8` | How much source coverage and error change as same-order support rises? The recorded observations and admitted families are fixed. |
+| `consensus` vs `conditional` | Does the fixed two-question rule improve end-to-end success at the same interaction budget? |
+
 **Existing traces.** Use the validation and test artifacts from the equal-count diagnostic above. A study judge manifest with a single `withheld` arm is accepted for validation. This pilot fits literal rules on successful validation questions and scores choices on untouched test prefixes without loading an actor.
 
 ```bash
@@ -207,20 +218,23 @@ python -B binding.py orderpilot --input "$validation_trace_attempt" --against "$
   --judge "$validation_judge" --checkpoint "$checkpoint" --output "$order_report" --run
 ```
 
-**Full deployment.** Train the `witnesses` suite with this revision. Use its final checkpoint, hints-withheld source replay and sealed cases as above. The two additional banks are fitted at the training barriers. Checkpoints that lack producer order can supply raw traces for the pilot. Full deployment requires the published order-aware banks.
+The pilot reports correct choices, wrong choices and abstentions for all four prespecified minimums on the same replay-sensitive test cases. Its conflict breakdown separates disagreement in the current order from disagreement confined to the other order. Read coverage and errors together. The deployment minimum of two is fixed before test and the sweep is descriptive.
+
+**Full deployment.** Train the `witnesses` suite with this revision. Use its final checkpoint, hints-withheld source replay and sealed cases as above. The three order banks are fitted at the training barriers. Compatible saved traces can supply the pilot. The additional deployment arm requires a published conditional bank. Older two-arm publications can still be evaluated with the original two arms.
 
 ```bash
-for arm in identity consensus; do
+for arm in identity consensus conditional; do
   python -B experiment.py evaluate --root "$run_root" --arm teacher --resume "$checkpoint" \
     --split test --allow-test --operand-probe deployed --source-probe "$cases" \
     --witness-arm "$arm" --run || break
 done
 python -B binding.py orderfinal --input "$identity_attempt" --against "$consensus_attempt" \
-  --source-replay "$source_replay_attempt" --judge "$order_judge" --checkpoint "$checkpoint" \
+  --conditional "$conditional_attempt" --source-replay "$source_replay_attempt" \
+  --judge "$order_judge" --checkpoint "$checkpoint" \
   --output "$order_final_report" --run
 ```
 
-Score the two deployments together under judge arms `identity` and `consensus`. Read full-split paired pass@1 first. On replay-sensitive slots, the order panel reports correct choices, errors and abstentions alongside always choosing the latest result. The `reversed_order` group contains families seen in one training order and encountered in the opposite order at test time. The balanced summary gives equal weight to both observed test orders within a family, then equal weight to each family represented in both orders. Its mean is null if none qualify. These strata describe naturally occurring orders. A causal effect of changing order would require executing both admissible orders from the same initial state.
+Score the deployments together under judge arms `identity`, `consensus` and `conditional`. For a legacy pair, omit `--conditional` and score the two corresponding judge arms. Read full-split paired pass@1 with tool calls, measured tokens and elapsed time. Usage means use questions with observations in every arm for that metric and report missing counts. The conditional deployment report also counts joint changes in the realized parameter choice, the consumer predicate and whole-task success across reviewed questions, including unreached calls. The replay panel scores the same frozen prefixes for all banks alongside always taking the latest result. The `reversed_order` group contains families seen in one training order and encountered in the opposite order at test time. The balanced summary gives equal weight to both observed test orders within a family, then equal weight to each family represented in both orders. Its mean is null if none qualify. These strata describe naturally occurring orders. A causal effect of changing order would require executing both admissible orders from the same initial state.
 
 ### ToolGraph-style scoring protocol
 

@@ -670,9 +670,13 @@ def witness_verdict(memory, tools, data, labels):
     choice = hints[0]['value'][evidence.REFERENCE] if hints else None
     label = next((label for item, label in zip(data['candidates'], labels) if item['source'] == choice), None)
     return 'abstain' if label is None else 'correct' if label == 'correct' else 'wrong'
-def order_panel(pool, banks, tools, test, cases):
+def order_panel(pool, banks, tools, test, cases, *, support_grid=False):
     decisions, strata = {}, defaultdict(dict)
     rules = banks['consensus']['role_rules']
+    arms = (*banks, 'latest')
+    sweep = evidence.conditional_order_banks({key: value for key, value in banks['consensus'].items() if key != 'role_rules'},
+        pool, rules, evidence.ORDER_SUPPORT_GRID) if support_grid else {}
+    sensitivity = defaultdict(dict)
     retained = {canonical_hash([target, path, slot, left, right])
         for target, rows in rules.items() for left, path, slot, right, _, _ in rows}
     for task, case in sorted(cases.items()):
@@ -685,6 +689,7 @@ def order_panel(pool, banks, tools, test, cases):
         choices['latest'] = ('abstain' if a['source']['call_id'] == b['source']['call_id'] else
             'correct' if receipt['recency'] == 'correct' else 'wrong')
         key, order, stratum = None, None, 'outside_pair'
+        cell, opposing_cell = set(), set()
         if a['version'] != b['version'] and a['source']['path'] == b['source']['path']:
             key = canonical_hash([data['consumer'], a['source']['path'], data['slot'], a['version'], b['version']])
             stratum = 'no_trained_rule'
@@ -692,6 +697,8 @@ def order_panel(pool, banks, tools, test, cases):
                 ids = [call['call_id'] for call in data['prefix']]
                 order = int(ids.index(a['source']['call_id']) > ids.index(b['source']['call_id']))
                 codes = {code for events in pool[key]['orders'].values() for code in events}
+                cell = {code%2 for code in codes if code//2 == order}
+                opposing_cell = {code%2 for code in codes if code//2 != order}
                 seen = {code//2 for code in codes}
                 _, votes = evidence.order_predictions(codes)
                 if votes == [None, None]:
@@ -702,9 +709,15 @@ def order_panel(pool, banks, tools, test, cases):
                     stratum = 'both_fixed' if votes[0] == votes[1] else 'both_positional'
         decisions[task] = dict(family_sha256=key, earlier_index=order, stratum=stratum, choices=choices)
         strata[stratum][task] = choices
-    def summarize(rows):
+        if sweep:
+            votes = {'consensus': choices['consensus']}
+            votes.update({f'min{minimum}': witness_verdict(bank, tools, data, labels) for minimum, bank in sweep.items()})
+            group = ('current_order_conflict' if len(cell) == 2 else
+                'other_order_conflict' if len(cell) == 1 and len(opposing_cell) == 2 else 'other_cases')
+            sensitivity[group][task] = votes
+    def summarize(rows, names=arms):
         return dict(questions=len(rows), decisions={arm: dict(Counter(row[arm] for row in rows.values()))
-            for arm in (*evidence.ROLE_ARMS, 'latest')})
+            for arm in names})
     entire = {task: row['choices'] for task, row in decisions.items()}
     by_family = defaultdict(lambda: defaultdict(list))
     for row in decisions.values():
@@ -713,15 +726,22 @@ def order_panel(pool, banks, tools, test, cases):
     crossed = [groups for groups in by_family.values() if set(groups) == {0, 1}]
     balanced = {arm: {end: sum(sum(sum(row[arm] == end for row in cell)/len(cell)
         for cell in groups.values())/2 for groups in crossed)/len(crossed)
-        for end in ('correct', 'wrong', 'abstain')} for arm in (*evidence.ROLE_ARMS, 'latest')} if crossed else None
+        for end in ('correct', 'wrong', 'abstain')} for arm in arms} if crossed else None
     paired = {end: paired_summary({arm: [dict(question_sha256=task, sample_index=0, success=row[arm] == end)
-        for task, row in entire.items()] for arm in (*evidence.ROLE_ARMS, 'latest')})
+        for task, row in entire.items()] for arm in arms})
         for end in ('correct', 'wrong')} if entire else {}
-    return dict(questions=len(test['episodes']), reviewed=len(cases), replay_status=dict(Counter(
+    report = dict(questions=len(test['episodes']), reviewed=len(cases), replay_status=dict(Counter(
         test['episodes'][task]['source_substitution']['status'] for task in cases)), sensitive=summarize(entire),
         by_order={key: summarize(rows) for key, rows in sorted(strata.items())}, paired=paired, cases=decisions,
         balanced_test_orders=dict(families=len(crossed), eligible_test_families=len(by_family),
             questions=sum(len(cell) for groups in crossed for cell in groups.values()), mean=balanced))
+    if sweep:
+        names = ('consensus', *(f'min{minimum}' for minimum in sweep))
+        all_votes = {task: votes for rows in sensitivity.values() for task, votes in rows.items()}
+        report['support_sweep'] = dict(minimums=list(sweep), overall=summarize(all_votes, names),
+            by_conflict={group: summarize(sensitivity[group], names) for group in
+                ('current_order_conflict', 'other_order_conflict', 'other_cases')})
+    return report
 def witness_comparison(calibration_folder, test_folder, judge, checkpoint, *, ordered=False):
     from control.runtime import verify_checkpoint
     calibration = operand_attempt(calibration_folder, 'withheld')
@@ -742,12 +762,13 @@ def witness_comparison(calibration_folder, test_folder, judge, checkpoint, *, or
         pool = {}
         witness_families(calibration, scores, tools, ordered_pool=pool)
         evidence.validate_witness_pool(pool)
-        banks, support = evidence.fit_role_banks(evidence.new_operands(contrast=True), pool, state['contextual']['options']['limit'])
+        banks, support = evidence.fit_role_banks(evidence.new_operands(contrast=True), pool,
+            state['contextual']['options']['limit'], conditional=True)
         return dict(format='evocond_order_transfer_v1', calibration=a, test=b, support=support,
             calibration_questions=len(scores), calibration_successes=sum(row['success'] is True for row in scores.values()),
             calibration_outcomes_sha256=calibration['complete']['outcomes_sha256'], calibration_judge_sha256=file_digest(judge/'judge_protocol.json'),
             test_outcomes_sha256=test['complete']['outcomes_sha256'], pool_sha256=canonical_hash(pool),
-            **order_panel(pool, banks, tools, test, cases))
+            **order_panel(pool, banks, tools, test, cases, support_grid=True))
     families = witness_families(calibration, scores, tools)
     coverage = Counter(scheduled=len(cases), test_questions=len(test['episodes']), calibration_questions=len(scores),
         calibration_successes=sum(row['success'] is True for row in scores.values()), calibration_families=len(families))
@@ -787,6 +808,19 @@ def witness_comparison(calibration_folder, test_folder, judge, checkpoint, *, or
         validation_judge_sha256=file_digest(judge/'judge_protocol.json'), test_outcomes_sha256=test['complete']['outcomes_sha256'],
         witnesses_per_bank=2, matched_families=len({row['family_sha256'] for row in decisions.values()}),
         coverage=dict(coverage), decisions=scoped, comparisons=comparisons, cases=decisions)
+def matched_usage(attempts, subjects):
+    metrics = {}
+    for metric in ('elapsed_seconds', 'actor_input_tokens', 'actor_output_tokens', 'retrieval_seconds', 'tool_seconds'):
+        values = {arm: {task: attempt['episodes'][task].get('metrics', {}).get(metric) for task in subjects}
+            for arm, attempt in attempts.items()}
+        if any(type(value) not in (int, float) or not math.isfinite(value) or value < 0
+                for rows in values.values() for value in rows.values() if value is not None):
+            raise ValueError('Matched usage requires finite nonnegative observations')
+        common = [task for task in subjects if all(rows[task] is not None for rows in values.values())]
+        metrics[metric] = dict(matched_questions=len(common), missing_by_arm={arm: sum(value is None for value in rows.values())
+            for arm, rows in values.items()}, mean_on_matched={arm: sum(rows[task]/len(common) for task in common) if common else None
+            for arm, rows in values.items()})
+    return metrics
 def witness_deployment_report(folders, replay_folder, judge, checkpoint):
     from control.runtime import verify_checkpoint
     attempts = {arm: operand_attempt(folder, 'deployed') for arm, folder in folders.items()}
@@ -809,12 +843,15 @@ def witness_deployment_report(folders, replay_folder, judge, checkpoint):
             or canonical_hash(pool) != shared['witness_pool_sha256']
             or trained['options']['horizon_steps']-1 != shared['witness_tool_budget']):
         raise ValueError('The test controls must identify the published matched training study')
-    ordered = set(folders) == set(evidence.ROLE_ARMS)
-    arms = evidence.ROLE_ARMS if ordered else evidence.WITNESS_ARMS
+    conditional = set(folders) == set(evidence.ORDER_ARMS)
+    ordered = conditional or set(folders) == set(evidence.ROLE_ARMS)
+    arms = evidence.ORDER_ARMS if conditional else evidence.ROLE_ARMS if ordered else evidence.WITNESS_ARMS
     if set(folders) != set(arms):
         raise ValueError('Compare one matched pair of evidence policies')
-    fit = evidence.fit_role_banks if ordered else evidence.fit_witness_banks
-    banks, support = fit(memory, pool, trained['options']['limit'])
+    if ordered:
+        banks, support = evidence.fit_role_banks(memory, pool, trained['options']['limit'], conditional=conditional)
+    else:
+        banks, support = evidence.fit_witness_banks(memory, pool, trained['options']['limit'])
     bank_hashes = {arm: canonical_hash(bank) for arm, bank in banks.items()}
     if any(digest != trained['witness_bank_hashes'].get(arm) for arm, digest in bank_hashes.items()):
         raise ValueError('The test was not prepared from the paired training publication')
@@ -852,7 +889,8 @@ def witness_deployment_report(folders, replay_folder, judge, checkpoint):
                 sensitive[task] = {arm: witness_verdict(bank, tools, data, labels) for arm, bank in banks.items()}
     result = dict(format='evocond_order_deployment_v1' if ordered else 'evocond_witness_deployment_v1', controls=shared, bank_hashes=bank_hashes,
         training=trained['witness_totals'], support=support, questions=len(subjects), reviewed=len(cases),
-        replay_sensitive=len(sensitive), usage=usage, task_success=paired_summary({arm: [rows[task] for task in subjects]
+        replay_sensitive=len(sensitive), usage=usage, matched_usage=matched_usage(attempts, subjects),
+        task_success=paired_summary({arm: [rows[task] for task in subjects]
             for arm, rows in scores.items()}), fixed_prefix_choices={arm: Counter(row[arm] for row in sensitive.values()) for arm in records},
         realized_slots={arm: Counter(rows[task]['result'] for task in cases) for arm, rows in records.items()},
         realized_predicates={arm: Counter(rows[task]['oracle'] for task in cases) for arm, rows in records.items()})
@@ -865,6 +903,12 @@ def witness_deployment_report(folders, replay_folder, judge, checkpoint):
             scores[arms[1]][task]['success'] and not scores[arms[0]][task]['success'] for task in tasks),
             harmed=sum(scores[arms[0]][task]['success'] and not scores[arms[1]][task]['success'] for task in tasks))
             for key, tasks in sorted(strata.items())}
+    if conditional:
+        result['realized_conditional_transitions'] = dict(Counter(
+            (f"{records['consensus'][task]['result']}:{records['consensus'][task]['oracle']}_to_"
+             f"{records['conditional'][task]['result']}:{records['conditional'][task]['oracle']}|"
+             f"{int(scores['consensus'][task]['success'])}_to_{int(scores['conditional'][task]['success'])}")
+            for task in cases))
     if sensitive:
         result['sensitive_task_success'] = paired_summary({arm: [rows[task] for task in sensitive] for arm, rows in scores.items()})
         result['fixed_prefix_comparisons'] = {end: paired_summary({arm: [dict(question_sha256=task,
@@ -1018,6 +1062,7 @@ def main(argv=None):
     parser.add_argument('--against', type=Path)
     parser.add_argument('--source-replay', type=Path)
     parser.add_argument('--confirmed', type=Path)
+    parser.add_argument('--conditional', type=Path)
     parser.add_argument('--deployed', type=Path)
     parser.add_argument('--guided', type=Path)
     parser.add_argument('--reminder', type=Path)
@@ -1050,6 +1095,8 @@ def main(argv=None):
         parser.error('--against specifies the comparison attempt for a witness study')
     if (args.source_replay is not None) != (args.kind in deployments):
         parser.error('--source-replay specifies the completed hints-withheld test substitution')
+    if args.conditional is not None and args.kind != 'orderfinal':
+        parser.error('--conditional adds a published conditional arm to orderfinal')
     if (args.guided is not None) != (args.kind == 'lookup'):
         parser.error('Pass --guided only with a lookup comparison')
     if any(path is not None for path in (args.reminder, args.route)) and args.kind != 'lookup':
@@ -1070,8 +1117,10 @@ def main(argv=None):
         if args.checkpoint is None or args.judge is None or args.confirmed is not None or args.deployed is not None:
             parser.error('Final witness evaluation requires the paired checkpoint and test judge directory')
         arms = evidence.ROLE_ARMS if args.kind == 'orderfinal' else evidence.WITNESS_ARMS
-        report = witness_deployment_report(dict(zip(arms, (args.input, args.against))), args.source_replay,
-            args.judge, args.checkpoint)
+        folders = dict(zip(arms, (args.input, args.against), strict=True))
+        if args.conditional is not None:
+            folders['conditional'] = args.conditional
+        report = witness_deployment_report(folders, args.source_replay, args.judge, args.checkpoint)
     else:
         if args.confirmed is not None or args.deployed is not None or args.judge is not None:
             parser.error('Operand attempt and judge paths require the operands command')

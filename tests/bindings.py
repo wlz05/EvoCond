@@ -350,8 +350,25 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(panel['balanced_test_orders']['families'], 1)
         self.assertEqual(panel['balanced_test_orders']['mean']['identity']['wrong'], .5)
         self.assertEqual(panel['balanced_test_orders']['mean']['consensus']['abstain'], .5)
+        reverse_winner = (target, right, '/id', 'x', left)
+        evidence.record_witnesses(pool, [(pair, 'separated'), (reverse_winner, 'separated')], 'f'*64,
+            {pair: {right}, reverse_winner: {right}})
+        banks, _ = evidence.fit_role_banks(evidence.new_operands(contrast=True), pool, 5, conditional=True)
+        panel = audit_script.order_panel(pool, banks, tools, dict(episodes=episodes), cases, support_grid=True)
+        sweep = panel['support_sweep']['by_conflict']
+        self.assertEqual(sweep['other_order_conflict']['decisions']['consensus'], {'abstain': 2})
+        self.assertEqual(sweep['other_order_conflict']['decisions']['min2'], {'correct': 2})
+        self.assertEqual(sweep['other_order_conflict']['decisions']['min4'], {'abstain': 2})
+        self.assertEqual(sweep['current_order_conflict']['decisions']['min1'], {'abstain': 1})
         cases.pop(task)
         self.assertIsNone(audit_script.order_panel(pool, banks, tools, dict(episodes=episodes), cases)['balanced_test_orders']['mean'])
+    def test_deployment_usage_requires_common_observations(self):
+        attempts = {'base': dict(episodes={'a': {'metrics': {'elapsed_seconds': 2}}, 'b': {}}),
+            'candidate': dict(episodes={'a': {'metrics': {'elapsed_seconds': 6}}, 'b': {'metrics': {'elapsed_seconds': 30}}})}
+        report = audit_script.matched_usage(attempts, ['a', 'b'])
+        self.assertEqual(report['elapsed_seconds'], dict(matched_questions=1, missing_by_arm={'base': 1, 'candidate': 0},
+            mean_on_matched={'base': 2, 'candidate': 6}))
+        self.assertIsNone(report['actor_input_tokens']['mean_on_matched']['base'])
     def receipt(self, task='base'):
         controls = {k: 'a'*64 for k in ('policy_hash', 'prefix_hash', 'candidate_hash', 'environment_hash', 'budget_hash')}
         cells = {k: {'executed': True, 'success': k.endswith('rebind'), 'controls': deepcopy(controls),
