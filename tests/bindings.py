@@ -353,13 +353,16 @@ class DiagnosticTests(unittest.TestCase):
         reverse_winner = (target, right, '/id', 'x', left)
         evidence.record_witnesses(pool, [(pair, 'separated'), (reverse_winner, 'separated')], 'f'*64,
             {pair: {right}, reverse_winner: {right}})
-        banks, _ = evidence.fit_role_banks(evidence.new_operands(contrast=True), pool, 5, conditional=True)
+        banks, _ = evidence.fit_role_banks(evidence.new_operands(contrast=True), pool, 5, conditional=True, localized=True)
         panel = audit_script.order_panel(pool, banks, tools, dict(episodes=episodes), cases, support_grid=True)
         sweep = panel['support_sweep']['by_conflict']
         self.assertEqual(sweep['other_order_conflict']['decisions']['consensus'], {'abstain': 2})
         self.assertEqual(sweep['other_order_conflict']['decisions']['min2'], {'correct': 2})
         self.assertEqual(sweep['other_order_conflict']['decisions']['min4'], {'abstain': 2})
         self.assertEqual(sweep['current_order_conflict']['decisions']['min1'], {'abstain': 1})
+        self.assertEqual(panel['sensitive']['decisions']['localized'], panel['support_sweep']['overall']['decisions']['min1'])
+        self.assertEqual(sweep['other_order_conflict']['rates']['min2'], dict(coverage=1, wrong_given_choice=0))
+        self.assertEqual(sweep['other_order_conflict']['rates']['min4'], dict(coverage=0, wrong_given_choice=None))
         cases.pop(task)
         self.assertIsNone(audit_script.order_panel(pool, banks, tools, dict(episodes=episodes), cases)['balanced_test_orders']['mean'])
     def test_deployment_usage_requires_common_observations(self):

@@ -308,7 +308,8 @@ class StageTests(unittest.TestCase):
                 operand_probe=protocol, source_manifest=manifest)
             runtime.engine.witness_pool = deepcopy(pool)
             banks, _ = evidence.fit_witness_banks(runtime.engine.registry['operands'], pool, runtime.engine.options['limit'])
-            roles, _ = evidence.fit_role_banks(runtime.engine.registry['operands'], pool, runtime.engine.options['limit'], conditional=True)
+            roles, _ = evidence.fit_role_banks(runtime.engine.registry['operands'], pool, runtime.engine.options['limit'],
+                conditional=True, localized=True)
             banks.update(roles)
             runtime.engine.witness_bank_hashes = {name: canonical_hash(bank) for name, bank in banks.items()}
             runtime.engine.freeze()

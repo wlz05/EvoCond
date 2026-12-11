@@ -375,7 +375,7 @@ SOURCE_LOOKUP_RESULTS = ('correct', 'wrong', 'other', 'not_reached', 'decision_c
 SOURCE_LOOKUP_ORACLES = ('passed', 'failed', 'execution_failed', 'unavailable', 'unscored')
 WITNESS_ARMS = ('alias', 'separated')
 ROLE_ARMS = ('identity', 'consensus')
-ORDER_ARMS = (*ROLE_ARMS, 'conditional')
+ORDER_ARMS = (*ROLE_ARMS, 'localized', 'conditional')
 ORDER_SUPPORT_GRID = (1, 2, 4, 8)
 WITNESS_FAMILY_LIMIT = 2048
 WITNESS_QUESTION_LIMIT = 64
@@ -482,7 +482,7 @@ def conditional_order_banks(memory, pool, rules, minimums):
                     votes.append(present[0] if len(present) == 1 and cell[present[0]] >= minimum else None)
                 bank['role_rules'].setdefault(target, []).append([left, path, slot, right, *votes])
     return banks
-def fit_role_banks(memory, pool, limit, *, conditional=False):
+def fit_role_banks(memory, pool, limit, *, conditional=False, localized=False):
     banks = {arm: dict(memory, role_rules={}) for arm in ROLE_ARMS}
     kept, qualified, crossed, inconsistent = {}, 0, 0, 0
     for key, row in sorted(pool.items()):
@@ -501,8 +501,11 @@ def fit_role_banks(memory, pool, limit, *, conditional=False):
         inconsistent += consensus == [None, None]
         for arm, votes in zip(ROLE_ARMS, (identity, consensus)):
             banks[arm]['role_rules'].setdefault(target, []).append([left, path, slot, right, *votes])
-    if conditional:
-        banks['conditional'] = conditional_order_banks(memory, pool, banks['consensus']['role_rules'], (2,))[2]
+    local_arms = {arm: minimum for arm, minimum, enabled in (('localized', 1, localized),
+        ('conditional', 2, conditional)) if enabled}
+    if local_arms:
+        local_banks = conditional_order_banks(memory, pool, banks['consensus']['role_rules'], local_arms.values())
+        banks.update({arm: local_banks[minimum] for arm, minimum in local_arms.items()})
     return banks, dict(retained_families=len(pool), eligible_families=qualified, published_families=sum(kept.values()),
         both_orders_seen=crossed, inconsistent_families=inconsistent, minimum_separating_questions=2)
 def fit_witness_banks(memory, pool, limit):
