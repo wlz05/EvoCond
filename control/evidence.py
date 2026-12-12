@@ -163,7 +163,9 @@ def _contrast_sources(ledger, tools, frontier, positions=None):
     outputs = {}
     for index, call in enumerate(ledger[:frontier]):
         version = call['tool_version']
-        if not call['success'] or not call['result_available'] or version not in tools:
+        if not call['success'] or not call['result_available'] or version is None:
+            continue
+        if tools is not None and version not in tools:
             continue
         inputs = {value for _, value in _fields(call['arguments'], arrays=True)}
         for path, value_hash in _fields(call['result']):
@@ -232,9 +234,12 @@ def operand_observations(ledger, tools, *, infer=False, frontiers=None, recurren
                 if type(frontier) is not int or not 0 <= frontier <= index:
                     raise ValueError('Invalid operand decision frontier')
                 positions = {} if orders is not None else None
-                outputs = _contrast_sources(ledger, tools, frontier, positions)
+                outputs = _contrast_sources(ledger, tools if matches is None else None, frontier, positions)
                 if matches is not None:
+                    # A new producer changes the visible group even outside the frozen catalog.
                     record_matches(*matches, outputs, target, schema, referenced)
+                    outputs = {path: {v: items for v, items in sources.items() if v in tools}
+                        for path, sources in outputs.items()}
                 for key, state in _contrasts(outputs, target, schema, referenced):
                     candidates.add((key, state))
                     if orders is not None and state == 'separated':
@@ -379,6 +384,7 @@ WITNESS_ARMS = ('alias', 'separated')
 ROLE_ARMS = ('identity', 'consensus')
 ORDER_ARMS = (*ROLE_ARMS, 'localized', 'conditional', 'pooled')
 MATCH_ARMS = ('singleton', 'frequency', 'intersection')
+WITNESS_POLICIES = WITNESS_ARMS+ORDER_ARMS+MATCH_ARMS
 ORDER_MINIMUM = 2
 ORDER_SUPPORT_GRID = (1, 2, 4, 8)
 WITNESS_FAMILY_LIMIT = 2048
@@ -665,7 +671,7 @@ def operand_probe(value):
             raise ValueError('Source choice capture requires a sealed source substitution attempt')
         fields.add('source_choices')
     if isinstance(value, dict) and 'witness_arm' in value:
-        if (value['witness_arm'] not in WITNESS_ARMS+ORDER_ARMS or 'source_cases_sha256' not in controls
+        if (value['witness_arm'] not in WITNESS_POLICIES or 'source_cases_sha256' not in controls
                 or value.get('split') != 'test' or 'source_lookup' in value
                 or type(value.get('witness_tool_budget')) is not int or value['witness_tool_budget'] < 1):
             raise ValueError('Witness deployment requires sealed test cases and its common tool budget')
@@ -916,7 +922,7 @@ def operands(memory, tools, schemas, ledger, *, allow_proposals=False, slot=None
     indices = {call['call_id']: i for i, call in enumerate(ledger)} if roles else {}
     groups = memory.get('match_rules', {}) if allow_proposals else {}
     positions = {}
-    outputs = _contrast_sources(ledger, tools, len(ledger), positions) if groups else {}
+    outputs = _contrast_sources(ledger, None, len(ledger), positions) if groups else {}
     hints = []
     for tool in schemas:
         target = tool['tool_version']

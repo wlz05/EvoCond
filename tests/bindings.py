@@ -8,6 +8,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 from types import SimpleNamespace
 from control.binding import prepare, apply_rewrites, response_loss_mask
 from control.runtime import Runtime, execution_context_fingerprint, schemas
@@ -398,6 +399,30 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(panel(prefix[:2])['decisions'], dict(singleton={'abstain': 1},
             frequency={'correct': 1}, intersection={'correct': 1}))
         self.assertEqual(panel(prefix[1:])['decisions']['intersection'], {'other': 1})
+    def test_match_outcomes_keep_unreached_calls_and_separate_withdrawals(self):
+        first, second = '1'*64, '2'*64
+        panel = dict(cases={first: dict(stratum='conflict', choices=dict(frequency='wrong', intersection='abstain')),
+            second: dict(stratum='conflict', choices=dict(frequency='abstain', intersection='abstain'))})
+        records = {arm: {task: dict(result='not_reached', oracle='unscored') for task in panel['cases']}
+            for arm in audit_script.MATCH_COMPARISON}
+        records['frequency'][first] = dict(result='wrong', oracle='failed')
+        scores = {arm: {task: dict(question_sha256=task, sample_index=0, success=arm == 'intersection')
+            for task in panel['cases']} for arm in records}
+        report = audit_script.match_outcomes(panel, scores, records)
+        self.assertIsNone(report['complementary']['task_success'])
+        self.assertEqual(report['conflict']['questions'], 2)
+        self.assertEqual(report['withdrawn']['task_success']['questions'], 1)
+        self.assertEqual(report['withdrawn']['realized_transitions'], {'wrong:failed_to_not_reached:unscored|0_to_1': 1})
+    def test_match_final_requires_the_four_controlled_attempts(self):
+        args = ['matchfinal', '--input', 'frequency', '--against', 'intersection', '--conditional', 'conditional',
+            '--source-replay', 'replay', '--judge', 'judge', '--checkpoint', 'checkpoint']
+        with patch.object(audit_script, 'witness_deployment_report', return_value={}) as deploy:
+            with patch('sys.stderr'), self.assertRaises(SystemExit):
+                audit_script.main(args)
+            with patch('builtins.print'):
+                audit_script.main([*args, '--singleton', 'singleton'])
+            deploy.assert_called_once_with({arm: Path(arm) for arm in audit_script.MATCH_COMPARISON},
+                Path('replay'), Path('judge'), Path('checkpoint'))
     def test_deployment_usage_requires_common_observations(self):
         attempts = {'base': dict(episodes={'a': {'metrics': {'elapsed_seconds': 2}}, 'b': {}}),
             'candidate': dict(episodes={'a': {'metrics': {'elapsed_seconds': 6}}, 'b': {'metrics': {'elapsed_seconds': 30}}})}

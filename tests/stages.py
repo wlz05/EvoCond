@@ -297,7 +297,7 @@ class StageTests(unittest.TestCase):
             decision=dict(prefix_sha256='d'*64, other_arguments_sha256=canonical_hash({'y': 1})))
         manifest = dict(format=SOURCE_PROBE_FORMAT, cases={task: case})
         config = dict(self.config, contextual=dict(self.config['contextual'], variant='witnesses', top_k=4, horizon_steps=4))
-        for arm in evidence.WITNESS_ARMS+evidence.ORDER_ARMS:
+        for arm in evidence.WITNESS_POLICIES:
             folder = self.runtime.root/arm
             dispatcher = dispatcher_class()(folder/'registry.json', Backend(), initial_registry=registry)
             protocol = dict(format=OPERAND_PROBE_FORMAT, mode='deployed', split='test', witness_arm=arm,
@@ -311,6 +311,15 @@ class StageTests(unittest.TestCase):
             roles, _ = evidence.fit_role_banks(runtime.engine.registry['operands'], pool, runtime.engine.options['limit'],
                 arms=evidence.ORDER_ARMS)
             banks.update(roles)
+            if arm in evidence.MATCH_ARMS:
+                family = [consumer, '/value', 'x', 'int', [first, rival]]
+                runtime.engine.match_pool = {canonical_hash(family): dict(family=family,
+                    questions={'c'*64: [1, 1], 'd'*64: [1, 1]})}
+                grouped, _ = evidence.fit_match_banks(runtime.engine.registry['operands'],
+                    runtime.engine.match_pool, runtime.engine.options['limit'])
+                banks.update(grouped)
+            else:
+                runtime.engine.match_pool = None
             runtime.engine.witness_bank_hashes = {name: canonical_hash(bank) for name, bank in banks.items()}
             runtime.engine.freeze()
             runtime.engine.restore(runtime.engine.state())
@@ -328,6 +337,43 @@ class StageTests(unittest.TestCase):
             runtime.finish(episode)
             receipt = json.loads((folder/'outcomes.jsonl').read_text(encoding='utf-8'))['witness_deployment']
             self.assertEqual((receipt['calls'], receipt['result'], receipt['oracle']), (3, 'correct', 'passed'))
+    def test_match_pool_survives_restart_and_never_learns_from_failed_rollouts(self):
+        root = self.runtime.root/'matches'
+        root.mkdir()
+        config = dict(self.config, root=str(root), registry_path=str(root/'registry.json'),
+            contextual=dict(self.config['contextual'], variant='witnesses', top_k=4))
+        dispatcher = dispatcher_class()(config['registry_path'], Backend(), initial_registry=self.dispatcher.registry)
+        runtime = Runtime(config, dispatcher, encoder=Encoder())
+        versions = dispatcher.registry['aliases']
+        for stage_id, values in enumerate(((7, 7, 9), (11, 13, 11))):
+            for success in (True, False):
+                episode = runtime.begin(f'Find the value for example {stage_id}', PLAN, split='train')
+                runtime.select(episode)
+                runtime.assistant(episode, 'Collect three values')
+                for name, value in zip(('add', 'report', 'verify'), values, strict=True):
+                    runtime.observe(episode, name, dict(value=value), success=True, version=versions[name],
+                        arguments=dict(x=2, y=3))
+                runtime.select(episode)
+                runtime.assistant(episode, 'Format the value')
+                argument = values[0] if success else max(values)
+                runtime.observe(episode, 'format', argument+1, success=True, version=versions['format'],
+                    arguments=dict(x=argument, y=1), source_consumer=True)
+                runtime.finish(episode, task_success=success)
+            runtime.release_completed()
+            state = json.loads(json.dumps(runtime.snapshot()))
+            row, = state['contextual']['match_pool'].values()
+            self.assertEqual(len(row['questions']), stage_id+1)
+            self.assertEqual(set(state['contextual']['witness_bank_hashes']), set(evidence.WITNESS_POLICIES))
+            dispatcher = dispatcher_class()(config['registry_path'], Backend())
+            runtime = Runtime(config, dispatcher, encoder=Encoder())
+            runtime.restore(state)
+        banks, support = evidence.fit_match_banks(dispatcher.registry['operands'], runtime.engine.match_pool, 64)
+        self.assertEqual(support['by_evidence']['complementary'], 1)
+        self.assertEqual(canonical_hash(banks['intersection']), runtime.engine.witness_bank_hashes['intersection'])
+        corrupt = runtime.engine.state()
+        corrupt['match_pool'].clear()
+        with self.assertRaises(ValueError):
+            runtime.engine.restore(corrupt)
     def test_literal_candidates_cross_windows_and_restart_without_becoming_confirmed(self):
         for variant, batches in (('recurrence', 2), ('recurrence', 1), ('explicit', 1)):
             with self.subTest(variant=variant, batches=batches):

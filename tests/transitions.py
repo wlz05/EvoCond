@@ -350,6 +350,12 @@ class TransitionTests(unittest.TestCase):
         self.assertEqual(choose(prefix([31, 31, 33])), [])
         duplicate = call_record('again', 'b', b, True, {}, {'value': 41})
         self.assertEqual(choose([*live, duplicate]), [])
+        unseen = call_record('new', 'other', 'e'*64, True, {}, {'value': 41})
+        self.assertEqual(choose([*live, unseen]), [])
+        shifted = {}
+        last = call_record('end', 'consume', target, True, {'x': 31}, 31)
+        operand_observations([*live, unseen, last], tools, frontiers={4: 4}, matches=(shifted, '4'*64))
+        self.assertEqual(next(iter(shifted.values()))['family'][-1], [a, b, c, 'e'*64])
         invalid = deepcopy(matches)
         next(iter(invalid.values()))['questions']['1'*64][0] = 8
         with self.assertRaises(ValueError):

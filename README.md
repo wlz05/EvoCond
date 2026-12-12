@@ -257,6 +257,31 @@ python -B binding.py orderfinal --input "$identity_attempt" --against "$consensu
 
 Score the deployments together under the same arm labels used in the launch. Read full-split paired pass@1 with tool calls, measured tokens and elapsed time. Usage means use questions with observations in every arm for that metric and report missing counts. The deployment report counts joint changes in the realized parameter choice, the consumer predicate and whole-task success for each component contrast across reviewed questions, including unreached calls. The replay panel scores the same frozen prefixes for all banks alongside always taking the latest result. The `reversed_order` group contains families seen in one training order and encountered in the opposite order at test time. The balanced summary gives equal weight to both observed test orders within a family, then equal weight to each family represented in both orders. Its mean is null if none qualify. These strata describe naturally occurring orders. A causal effect of changing order would require executing both admissible orders from the same initial state.
 
+### When should a frequent suggestion be withdrawn?
+
+The `witnesses` run saves the surviving sources for each retained training question and group. At each checkpoint it publishes the three rules above alongside the pairwise `conditional` control. All four deployments share the actor, explicit links, training trajectories and call budget. The three group rules require the same ordered producers at inference and a value unique to the proposed source within that group. A checkpoint with only pair counts lacks the joint observations. Use complete traces for the pilot or train a new `witnesses` run for the four deployments.
+
+Use the final checkpoint and the same sealed cases and withheld replay as above. Reuse the `conditional` attempt from `orderfinal` if these inputs match. In that case omit `conditional` from the loop.
+
+```bash
+for arm in frequency intersection singleton conditional; do
+  python -B experiment.py evaluate --root "$run_root" --arm teacher --resume "$checkpoint" \
+    --split test --allow-test --operand-probe deployed --source-probe "$cases" \
+    --witness-arm "$arm" --run || break
+done
+```
+
+Score the four answer exports in one `evocond_judge_manifest_v2` test manifest with the exact labels above. Set each attempt path to its completed evaluation directory. Set `match_judge` to the output directory of [judge.py](judge.py).
+
+```bash
+python -B binding.py matchfinal --input "$frequency_attempt" --against "$intersection_attempt" \
+  --singleton "$singleton_attempt" --conditional "$conditional_attempt" \
+  --source-replay "$source_replay_attempt" --judge "$match_judge" --checkpoint "$checkpoint" \
+  --output "$match_report" --run
+```
+
+Read full-split paired pass@1 and call counts first. Only the withheld prefixes determine membership in `outcomes_by_evidence`. On `complementary` cases compare intersection with singleton. Within `conflict`, the `withdrawn` subset isolates suggestions that frequency makes and intersection withholds. Count both rescues and regressions. Live executions can diverge. The report tracks the argument value, consumer predicate and task outcome together, retaining unreached calls and changed decisions. Only the fixed-prefix comparison scores source identity directly. An empty subgroup has no accuracy estimate.
+
 ### ToolGraph-style scoring protocol
 
 All three selectors receive the same two sources for one consumer slot. Recurrence and EvoCond apply their learned references to that pair. The ToolGraph-style $Q_{\mathrm{llm}}$ adapter reads the predecision history, prior results, tool contracts and the two resolved calls. It gives each call a 0–10 score in both candidate orders. Both passes must prefer the same source by `--score-margin` points (default 1). Ties, small margins and reversals are abstentions. Malformed scores or context overflow are counted separately. The report keeps missed and unaligned replays in the sealed-case denominator. For valid pairs, it reports correct, wrong and abstained choices separately on sensitive and interchangeable cases, plus per-question Recurrence-to-EvoCond transitions, paired accuracy intervals on sensitive cases and scorer cost.

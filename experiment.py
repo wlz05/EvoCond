@@ -23,7 +23,7 @@ from control.runtime import validate_config as validate_runtime
 from control.runtime import execution_context_fingerprint
 from control.runtime import verify_checkpoint
 from control.runtime import FORMAT as RUNTIME_FORMAT
-from control.evidence import OPERAND_PROBE_FORMAT, OPERAND_PROBE_MODES, ORDER_ARMS, SOURCE_LOOKUP_MODES, WITNESS_ARMS, operand_probe, source_cases
+from control.evidence import OPERAND_PROBE_FORMAT, OPERAND_PROBE_MODES, SOURCE_LOOKUP_MODES, WITNESS_POLICIES, operand_probe, source_cases
 from splits import audit, file_digest, rows
 from convert import prepared, validate_official_row, question_hash
 from control.contracts import publish, relative, strict_json
@@ -618,7 +618,7 @@ def main():
     parser.add_argument('--source-probe', help='Annotated source pairs for source replay or lookup evaluation')
     parser.add_argument('--source-choices', action='store_true', help='Capture a matched three-arm source decision panel')
     parser.add_argument('--source-lookup', choices=SOURCE_LOOKUP_MODES, help='Evaluate the optional evidence lookup with matched budgets')
-    parser.add_argument('--witness-arm', choices=WITNESS_ARMS+ORDER_ARMS, help='Deploy one matched evidence bank on the locked test split')
+    parser.add_argument('--witness-arm', choices=WITNESS_POLICIES, help='Deploy one matched evidence bank on the locked test split')
     parser.add_argument('--collect-source-traces', action='store_true',
         help='Record structured call evidence from a hints-withheld evaluation')
     parser.add_argument("--run", action="store_true")
@@ -686,7 +686,7 @@ def main():
         dataset = Path(frozen['config']['datasets'][args.split])
         prepared_from = source_manifest.get('preparation')
         if args.source_choices or args.source_lookup or args.witness_arm:
-            from control.evidence import CONTRAST_BINDINGS, validate_witness_pool
+            from control.evidence import CONTRAST_BINDINGS, MATCH_ARMS, validate_match_pool, validate_witness_pool
             state = read(Path(resume)/'method_runtime/runtime.json')
             bank = state['registry']
             allowed = ('dataflow',) if args.source_lookup else ('witnesses',) if args.witness_arm else ('dataflow', 'witnesses')
@@ -707,6 +707,10 @@ def main():
                     raise ValueError('Use the final scheduled actor and training evidence checkpoint in both arms')
                 witness_pool = origin['witness_pool']
                 validate_witness_pool(witness_pool)
+                if args.witness_arm in MATCH_ARMS:
+                    if 'match_pool' not in origin:
+                        raise ValueError('Use orderpilot with complete traces or train a new witnesses checkpoint')
+                    validate_match_pool(origin['match_pool'])
                 if args.witness_arm not in origin['witness_bank_hashes']:
                     raise ValueError('The selected bank was not published by this training checkpoint')
         if prepared_from is not None and (
