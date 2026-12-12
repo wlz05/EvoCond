@@ -319,6 +319,73 @@ class TransitionTests(unittest.TestCase):
         self.assertEqual(rules('pooled'), [[0, 0]])
         evidence.record_witnesses(pool, [(reversed_link, 'separated')], 'f'*64, {reversed_link: {right}})
         self.assertEqual(rules('pooled'), [[0, None]])
+    def test_complementary_aliases_identify_a_live_source_across_questions(self):
+        a, b, c, target = (char*64 for char in 'abcd')
+        tools = {a: {}, b: {}, c: {}, target: dict(name='consume', code='def consume(x: int):\n    return x')}
+        schemas = [dict(name='consume', tool_version=target)]
+        matches = {}
+        def prefix(values):
+            return [call_record(name, name, version, True, {'key': 1}, {'value': value})
+                for name, version, value in zip('abc', (a, b, c), values, strict=True)]
+        def observe(base, values, argument, frontier=3):
+            last = call_record('end', 'consume', target, True, {'x': argument}, argument)
+            operand_observations([*prefix(values), last], tools, frontiers={3: frontier}, matches=(matches, base*64))
+        def choose(calls, arm='intersection'):
+            banks, _ = evidence.fit_match_banks(new_operands(contrast=True), matches, 8)
+            hints = operands(banks[arm], tools, schemas, calls, allow_proposals=True)
+            return [item['value'][REFERENCE]['call_id'] for item in hints]
+        live = prefix([31, 32, 33])
+        observe('1', [9, 9, 9], 9)
+        observe('1', [7, 7, 9], 7, frontier=2)
+        observe('1', [7, 7, 1], 7)
+        self.assertEqual(matches, {})
+        observe('1', [7, 7, 9], 7)
+        observe('1', [7, 7, 9], 7)
+        self.assertEqual(choose(live), [])
+        observe('2', [12, 10, 12], 12)
+        self.assertEqual(choose(live), ['a'])
+        self.assertEqual(choose(live, 'singleton'), [])
+        self.assertEqual(choose(live[::-1]), [])
+        self.assertEqual(choose(live[:2]), [])
+        self.assertEqual(choose(prefix([31, 31, 33])), [])
+        duplicate = call_record('again', 'b', b, True, {}, {'value': 41})
+        self.assertEqual(choose([*live, duplicate]), [])
+        invalid = deepcopy(matches)
+        next(iter(invalid.values()))['questions']['1'*64][0] = 8
+        with self.assertRaises(ValueError):
+            evidence.validate_match_pool(invalid)
+        observe('3', [16, 18, 18], 18)
+        self.assertEqual(choose(live), [])
+    def test_match_support_distinguishes_single_questions_and_singleton_calls(self):
+        a, b, c, target = (char*64 for char in 'abcd')
+        family = [target, '/id', 'x', 'int', [a, b, c]]
+        questions = {'0'*64: [1, 7]}
+        matches = {canonical_hash(family): dict(family=family, questions=questions)}
+        def winners():
+            banks, counts = evidence.fit_match_banks(new_operands(contrast=True), matches, 8)
+            return [rows[4] for bank in banks.values() for rows in bank['match_rules'].get(target, ())], counts
+        self.assertEqual(winners()[0], [])
+        questions['1'*64] = [3, 7]
+        self.assertEqual(winners()[0], [None, a, a])
+        self.assertEqual(winners()[1]['by_evidence']['within_question'], 1)
+        questions.update({'2'*64: [1, 1], '3'*64: [1, 1]})
+        self.assertEqual(winners()[0], [a, a, a])
+        questions['4'*64] = [6, 7]
+        self.assertEqual(winners()[0], [a, a, None])
+    def test_joint_survivor_agrees_with_frequency_unless_evidence_conflicts(self):
+        a, b, c, target = (char*64 for char in 'abcd')
+        family = [target, '/id', 'x', 'int', [a, b, c]]
+        for first in range(1, 7):
+            for second in range(1, 7):
+                masks = (first, second, second)
+                questions = {str(i)*64: [m, m if m.bit_count() == 1 else 7] for i, m in enumerate(masks)}
+                pool = {canonical_hash(family): dict(family=family, questions=questions)}
+                banks, _ = evidence.fit_match_banks(new_operands(contrast=True), pool, 1)
+                winner, frequency = (banks[arm]['match_rules'][target][0][4] for arm in ('intersection', 'frequency'))
+                common = first & second
+                self.assertEqual(winner, {1: a, 2: b, 4: c}.get(common))
+                if common:
+                    self.assertEqual(winner, frequency)
     def test_previous_confirmation_without_exposure_receipt_is_a_proposal(self):
         tools = {'a'*64: {}, 'b'*64: dict(name='consumer', code='def consumer(x: int):\n    return x')}
         previous = dict(format=EXPOSED_BINDINGS, targets={'b'*64: [['a'*64, '/value', 'x']]}, proposals={},

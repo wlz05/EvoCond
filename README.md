@@ -8,6 +8,8 @@ The original ordering experiments achieve state-of-the-art pass@1 performance in
 
 ## Dataflow Memory
 
+A trace can rule out a source even when it cannot identify one. Suppose three lookups A, B and C return IDs at the same path. On one question the consumed ID matches A and B. On another it matches A and C. Only A explains both calls under a stable copy rule. The `intersection` experiment keeps each match set intact. The agent receives the resulting reference as a suggestion and can ignore it.
+
 A successful run can establish where a tool argument came from. Its chronological order also includes incidental actions. If a lookup produces an ID, an unrelated check runs, and a final tool consumes the ID, the reusable relation connects the lookup result directly to the final tool's argument. The same relation survives moving the unrelated check.
 
 Two tools can return the same varying value because they share an input. A sequence of successful literal matches can leave both sources plausible. EvoCond records an alias when two compatible results at the same output path match the same argument. It records separation when both producers are present and only one result matches. An alias and a separation from different successful base questions qualify the winning source for a provisional hint against that specific rival. Both producers must precede the consumer decision. Direct input echoes supply neither witness.
@@ -223,6 +225,20 @@ python -B binding.py orderpilot --input "$validation_trace_attempt" --against "$
 ```
 
 The pilot reports correct choices, wrong choices and abstentions for all four prespecified minimums on the same replay-sensitive test cases. It also reports the fraction of cases with a choice and the error rate among choices. The error rate is undefined for an arm with zero choices. The conflict breakdown separates disagreement in the current order from disagreement confined to the other order. The deployment minimum of two is fixed before test and the sweep is descriptive. Every point on the sweep uses the same family admission rule of at least two separating questions across both orders. The minimum of one varies support within an admitted family. The `agreement_pooling` section shows how the two banks differ on exactly the same prefixes and scores the additional recommendations.
+
+**Learning from ambiguous copies.** The same `orderpilot` command also reports `full_prefix`. It reconstructs groups from successful validation traces. Each group fixes the consumer version, required argument, output path, scalar type and ordered list of compatible producer versions visible before the decision. A repeated producer at that path or a direct input echo excludes the group. Explicit references have their own receipts. Literal values that match none or all of the group contribute no evidence.
+
+For question $q$, let $S_q$ be the intersection of its informative match sets across calls and rollouts. Each question contributes once. All three rules share the same retained groups and require support from at least two different questions.
+
+| Rule | Source suggested |
+| --- | --- |
+| `singleton` | The unanimous source across calls with a unique match, supported by at least two questions. |
+| `frequency` | The unique source appearing in the most question sets, with at least two votes. |
+| `intersection` | The sole member of $\bigcap_q S_q$. |
+
+When every question leaves several candidates and their intersection has size one, `complementary` measures what ambiguous observations add over unique matches. Frequency also selects that survivor. The sharper test is `conflict`. If three questions support A and a fourth excludes A, frequency can still recommend A. Read `conflict_frequency_to_intersection` for both wrong choices avoided and correct choices lost. The inference assumes a stable direct copy within the group. A value computed independently can fit the same observations.
+
+All three rules and the earlier `conditional` control read the full prefix. A suggestion outside the independently reviewed pair counts as `other`, since only the two reviewed calls have outcome labels. The pilot reports matched suggestions on replay-sensitive cases. It requires the original traces because pair counts omit which alternatives appeared together.
 
 **Full deployment.** Train the `witnesses` suite with this revision. Use its final checkpoint, hints-withheld source replay and sealed cases as above. The order banks are fitted from the same training pool at the training barriers. Compatible saved traces can supply the pilot. Each deployment arm requires its published bank. For older checkpoints, pass the attempts for the banks actually published and use the corresponding judge arm labels.
 

@@ -631,7 +631,7 @@ def choice_input(case, receipt):
     if labels[latest] != receipt['recency'] and data['candidates'][0]['source']['call_id'] != data['candidates'][1]['source']['call_id']:
         raise ValueError('Recorded source recency disagrees with the frozen invocation order')
     return data, labels, votes
-def witness_families(calibration, scores, tools, *, ordered_pool=None):
+def witness_families(calibration, scores, tools, *, ordered_pool=None, match_pool=None):
     'Extract the same literal witnesses used by the live memory writer.'
     families = defaultdict(lambda: defaultdict(set))
     for task, episode in calibration['episodes'].items():
@@ -640,7 +640,9 @@ def witness_families(calibration, scores, tools, *, ordered_pool=None):
         trace = episode.get('source_trace')
         frontiers = trace_frontiers(trace)
         orders = {} if ordered_pool is not None else None
-        _, observations = evidence.operand_observations(trace['calls'], tools, frontiers=frontiers, orders=orders)
+        matches = None if match_pool is None else (match_pool, task)
+        _, observations = evidence.operand_observations(trace['calls'], tools, frontiers=frontiers,
+            orders=orders, matches=matches)
         if ordered_pool is not None:
             evidence.record_witnesses(ordered_pool, observations, task, orders)
             continue
@@ -661,15 +663,46 @@ def witness_banks(family, history):
             evidence.collect_contrasts(window, candidates, base)
         banks[arm], _ = evidence.publish_operands(evidence.new_operands(contrast=True), set(), window, limit=2)
     return banks, witnesses
-def witness_verdict(memory, tools, data, labels):
+def witness_verdict(memory, tools, data, labels, *, full_prefix=False, audit=None):
     if data['consumer'] not in tools:
         return 'abstain'
     schemas = [dict(name=data['consumer_name'], tool_version=data['consumer'])]
-    locations = {(item['source']['call_id'], item['source']['path']) for item in data['candidates']}
-    hints = evidence.operands(memory, tools, schemas, data['prefix'], allow_proposals=True, slot=data['slot'], locations=locations)
-    choice = hints[0]['value'][evidence.REFERENCE] if hints else None
+    locations = None if full_prefix else {(item['source']['call_id'], item['source']['path']) for item in data['candidates']}
+    hints = evidence.operands(memory, tools, schemas, data['prefix'], allow_proposals=True, slot=data['slot'],
+        locations=locations, match_audit=audit)
+    if not hints:
+        return 'abstain'
+    choice = hints[0]['value'][evidence.REFERENCE]
     label = next((label for item, label in zip(data['candidates'], labels) if item['source'] == choice), None)
-    return 'abstain' if label is None else 'correct' if label == 'correct' else 'wrong'
+    return 'other' if label is None else 'correct' if label == 'correct' else 'wrong'
+def match_panel(banks, tools, test, cases):
+    # Score only after selecting from every live result in the prefix.
+    decisions, strata = {}, defaultdict(list)
+    for task, case in sorted(cases.items()):
+        receipt = test['episodes'][task]['source_substitution']
+        if receipt['status'] != 'sensitive':
+            continue
+        data, labels, _ = choice_input(case, receipt)
+        audit = []
+        choices = {arm: witness_verdict(bank, tools, data, labels, full_prefix=True,
+            audit=audit if arm == 'intersection' else None) for arm, bank in banks.items()}
+        reason = audit[0] if len(audit) == 1 else 'multiple_groups' if audit else 'no_active_group'
+        decisions[task] = dict(stratum=reason, choices=choices)
+        strata[reason].append(task)
+    def summary(tasks):
+        counts = {arm: Counter(decisions[task]['choices'][arm] for task in tasks) for arm in banks}
+        return dict(questions=len(tasks), decisions=counts)
+    paired = {end: paired_summary({arm: [dict(question_sha256=task, sample_index=0,
+        success=row['choices'][arm] == end) for task, row in decisions.items()] for arm in banks})
+        for end in ('correct', 'wrong')} if decisions else {}
+    strata.setdefault('complementary', [])
+    transitions = Counter()
+    for task in strata.get('conflict', ()):
+        choice = decisions[task]['choices']
+        transitions[choice['frequency']+'_to_'+choice['intersection']] += 1
+    return dict(reviewed=len(cases), sensitive=summary(decisions), paired=paired,
+        by_evidence={key: summary(tasks) for key, tasks in sorted(strata.items())},
+        conflict_frequency_to_intersection=transitions, cases=decisions)
 def order_panel(pool, banks, tools, test, cases, *, support_grid=False):
     decisions, strata = {}, defaultdict(dict)
     rules = banks['consensus']['role_rules']
@@ -768,12 +801,15 @@ def witness_comparison(calibration_folder, test_folder, judge, checkpoint, *, or
     tools = state['registry']['semantic']
     scores = operand_scores(judge, {'withheld': calibration})['withheld']
     if ordered:
-        pool = {}
-        witness_families(calibration, scores, tools, ordered_pool=pool)
+        pool, matches = {}, {}
+        witness_families(calibration, scores, tools, ordered_pool=pool, match_pool=matches)
         evidence.validate_witness_pool(pool)
-        banks, support = evidence.fit_role_banks(evidence.new_operands(contrast=True), pool,
-            state['contextual']['options']['limit'], arms=evidence.ORDER_ARMS)
+        memory, limit = evidence.new_operands(contrast=True), state['contextual']['options']['limit']
+        banks, support = evidence.fit_role_banks(memory, pool, limit, arms=evidence.ORDER_ARMS)
+        grouped, counts = evidence.fit_match_banks(memory, matches, limit)
+        panel = match_panel(dict(grouped, conditional=banks['conditional']), tools, test, cases)
         return dict(format='evocond_order_transfer_v1', calibration=a, test=b, support=support,
+            full_prefix=dict(panel, support=counts, pool_sha256=canonical_hash(matches)),
             calibration_questions=len(scores), calibration_successes=sum(row['success'] is True for row in scores.values()),
             calibration_outcomes_sha256=calibration['complete']['outcomes_sha256'], calibration_judge_sha256=file_digest(judge/'judge_protocol.json'),
             test_outcomes_sha256=test['complete']['outcomes_sha256'], pool_sha256=canonical_hash(pool),

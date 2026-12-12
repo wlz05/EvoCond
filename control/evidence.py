@@ -202,7 +202,7 @@ def _literal_links(target, schema, referenced, available):
         if len(sources) == 1 and None not in sources:
             source, path = next(iter(sources))
             yield (target['tool_version'], source, path, field), value_hash
-def operand_observations(ledger, tools, *, infer=False, frontiers=None, recurrence=None, orders=None):
+def operand_observations(ledger, tools, *, infer=False, frontiers=None, recurrence=None, orders=None, matches=None):
     'Read explicit transfers and unique literal candidates from a successful episode.'
     known, contracts, links = {}, {}, set()
     available, candidates = {}, set()
@@ -233,6 +233,8 @@ def operand_observations(ledger, tools, *, infer=False, frontiers=None, recurren
                     raise ValueError('Invalid operand decision frontier')
                 positions = {} if orders is not None else None
                 outputs = _contrast_sources(ledger, tools, frontier, positions)
+                if matches is not None:
+                    record_matches(*matches, outputs, target, schema, referenced)
                 for key, state in _contrasts(outputs, target, schema, referenced):
                     candidates.add((key, state))
                     if orders is not None and state == 'separated':
@@ -376,10 +378,119 @@ SOURCE_LOOKUP_ORACLES = ('passed', 'failed', 'execution_failed', 'unavailable', 
 WITNESS_ARMS = ('alias', 'separated')
 ROLE_ARMS = ('identity', 'consensus')
 ORDER_ARMS = (*ROLE_ARMS, 'localized', 'conditional', 'pooled')
+MATCH_ARMS = ('singleton', 'frequency', 'intersection')
 ORDER_MINIMUM = 2
 ORDER_SUPPORT_GRID = (1, 2, 4, 8)
 WITNESS_FAMILY_LIMIT = 2048
 WITNESS_QUESTION_LIMIT = 64
+def _reserve(table, key, limit, parallel=None):
+    # Stable keys prevent evicted questions from returning with incomplete evidence.
+    if key not in table and len(table) >= limit:
+        last = max(table)
+        if key >= last:
+            return False
+        del table[last]
+        if parallel is not None:
+            parallel.pop(last, None)
+    return True
+def _group_values(sources, kind, contract):
+    # Keep producer order and reject ambiguous call identities and echoes.
+    group = {}
+    for version, outputs in sources.items():
+        if not any(type(value).__name__ == kind and _fits(value, contract) for value, _, _ in outputs):
+            continue
+        if len(outputs) != 1 or outputs[0][2]:
+            return {}
+        group[version] = outputs[0][1]
+    return group
+def record_matches(pool, base, outputs, target, schema, referenced):
+    for field in schema['required']:
+        value = target['arguments'].get(field)
+        contract = schema['properties'][field]
+        if (len(field) > 128 or '/'+_escape(field) in referenced or not _literal(value)
+                or not _fits(value, contract)):
+            continue
+        kind, actual = type(value).__name__, canonical_hash(value)
+        for path, sources in outputs.items():
+            values = _group_values(sources, kind, contract)
+            if len(values) < 2:
+                continue
+            # Each bit denotes a producer still consistent with this exact argument.
+            mask = sum(1 << i for i, digest in enumerate(values.values()) if digest == actual)
+            full = (1 << len(values))-1
+            if mask in (0, full):
+                continue
+            family = [target['tool_version'], path, field, kind, list(values)]
+            key = canonical_hash(family)
+            if not _reserve(pool, key, WITNESS_FAMILY_LIMIT):
+                continue
+            questions = pool.setdefault(key, dict(family=family, questions={}))['questions']
+            if not _reserve(questions, base, WITNESS_QUESTION_LIMIT):
+                continue
+            # Repeated rollouts narrow one question without adding support.
+            remaining, direct = questions.get(base, (full, full))
+            questions[base] = [remaining & mask, direct & mask if mask.bit_count() == 1 else direct]
+def validate_match_pool(pool):
+    if not isinstance(pool, dict) or len(pool) > WITNESS_FAMILY_LIMIT:
+        raise ValueError('Invalid source match pool')
+    for key, row in pool.items():
+        if (not isinstance(row, dict) or set(row) != {'family', 'questions'}
+                or not isinstance(row['family'], list) or len(row['family']) != 5):
+            raise ValueError('Invalid source match record')
+        target, path, field, kind, versions = row['family']
+        questions = row['questions']
+        if (not isinstance(versions, list) or len(versions) < 2
+                or any(not isinstance(v, str) or not VERSION.fullmatch(v) for v in (target, *versions))
+                or len(versions) != len(set(versions)) or kind not in ('int', 'float', 'str')
+                or not isinstance(path, str) or len(path) > 1024 or path and not path.startswith('/')
+                or re.search(r'~(?![01])', path) or not isinstance(field, str) or not field.isidentifier()
+                or len(field) > 128 or canonical_hash(row['family']) != key
+                or not isinstance(questions, dict) or not 1 <= len(questions) <= WITNESS_QUESTION_LIMIT):
+            raise ValueError('Invalid ordered source group')
+        full = (1 << len(versions))-1
+        for base, masks in questions.items():
+            if (not isinstance(base, str) or not VERSION.fullmatch(base) or not isinstance(masks, list)
+                    or len(masks) != 2 or any(type(m) is not int or not 0 <= m <= full for m in masks)
+                    or masks[0] == full or masks[0] & masks[1] != masks[0]
+                    or masks[1] != full and masks[1].bit_count() > 1
+                    or len(versions) == 2 and masks[0] != masks[1]):
+                raise ValueError('Invalid per-question source intersection')
+def fit_match_banks(memory, pool, limit):
+    validate_match_pool(pool)
+    banks = {arm: dict(memory, match_rules={}) for arm in MATCH_ARMS}
+    counts = dict(complementary=0, within_question=0, direct=0, conflict=0, unresolved=0)
+    for _, row in sorted(pool.items()):
+        target, path, field, kind, versions = row['family']
+        readings = row['questions'].values()
+        if len(readings) < ORDER_MINIMUM or len(banks['intersection']['match_rules'].get(target, ())) >= limit:
+            continue
+        full = (1 << len(versions))-1
+        joint = single = full
+        support = 0
+        for remaining, direct in readings:
+            joint &= remaining
+            single &= direct
+            support += direct != full
+        if not joint:
+            reason = 'conflict'
+        elif joint.bit_count() > 1:
+            reason = 'unresolved'
+        elif support:
+            reason = 'direct'
+        elif any(mask.bit_count() == 1 for mask, _ in readings):
+            reason = 'within_question'
+        else:
+            reason = 'complementary'
+        counts[reason] += 1
+        # A unique intersection also wins a frequency vote. Conflicts separate the two rules.
+        votes = [sum(bool(mask & (1 << i)) for mask, _ in readings) for i in range(len(versions))]
+        peak = max(votes)
+        frequency = 1 << votes.index(peak) if peak >= ORDER_MINIMUM and votes.count(peak) == 1 else 0
+        for arm, mask in (('singleton', single if support >= ORDER_MINIMUM else full),
+                ('frequency', frequency), ('intersection', joint)):
+            winner = versions[mask.bit_length()-1] if mask.bit_count() == 1 else None
+            banks[arm]['match_rules'].setdefault(target, []).append([path, field, kind, versions, winner, reason])
+    return banks, dict(retained_groups=len(pool), published_groups=sum(counts.values()), by_evidence=counts)
 def witness_selection(readings):
     aliases, separated = [], []
     for task, values in sorted(readings.items()):
@@ -402,27 +513,19 @@ def witness_pair(family, winner, sample):
     return {'alias': [(sample['common'], common), (sample['repeat'], common)],
         'separated': [(sample['common'], common), (sample['separating'], separating)]}
 def record_witnesses(pool, candidates, base, orders=None):
-    # Cap by stable keys so a dropped question cannot reappear with incomplete readings.
     for (target, source, path, slot, rival), state in candidates:
         family = [target, path, slot, *sorted((source, rival))]
         key = canonical_hash(family)
-        if key not in pool and len(pool) >= WITNESS_FAMILY_LIMIT:
-            last = max(pool)
-            if key >= last:
-                continue
-            del pool[last]
+        if not _reserve(pool, key, WITNESS_FAMILY_LIMIT):
+            continue
         if key not in pool:
             pool[key] = dict(family=family, questions={})
             if orders is not None:
                 pool[key]['orders'] = {}
         row = pool[key]
         readings = row['questions']
-        if base not in readings and len(readings) >= WITNESS_QUESTION_LIMIT:
-            last = max(readings)
-            if base >= last:
-                continue
-            del readings[last]
-            row.get('orders', {}).pop(last, None)
+        if not _reserve(readings, base, WITNESS_QUESTION_LIMIT, row.get('orders')):
+            continue
         value = '' if state == 'alias' else source
         readings[base] = sorted({*readings.get(base, ()), value})
         if orders is not None and 'orders' in row and state == 'separated':
@@ -783,7 +886,23 @@ def replay_source(anchor, oracle, backend, *, task):
     if not cells['correct']['oracle']:
         return dict(receipt, status='correct_oracle_failed')
     return dict(receipt, status='invariant' if cells['decoy']['oracle'] else 'sensitive')
-def operands(memory, tools, schemas, ledger, *, allow_proposals=False, slot=None, locations=None):
+def _match_choices(rules, outputs, positions, ledger, schema, blocked, slot, locations, audit):
+    choices = {}
+    for path, field, kind, versions, winner, reason in rules:
+        if field not in schema['required'] or field in blocked or slot is not None and field != slot:
+            continue
+        values = _group_values(outputs.get(path, {}), kind, schema['properties'][field])
+        if list(values) != versions:
+            continue
+        if audit is not None:
+            audit.append(reason)
+        if winner is None or list(values.values()).count(values[winner]) != 1:
+            continue
+        ref = ledger[positions[path, winner]]['call_id'], path
+        if locations is None or ref in locations:
+            choices.setdefault(field, set()).add(ref)
+    return choices
+def operands(memory, tools, schemas, ledger, *, allow_proposals=False, slot=None, locations=None, match_audit=None):
     'Offer one unambiguous live operand per visible tool.'
     available = {}
     for call in ledger:
@@ -795,10 +914,13 @@ def operands(memory, tools, schemas, ledger, *, allow_proposals=False, slot=None
         tables.append((operand_proposals(memory), True))
     roles = memory.get('role_rules', {}) if allow_proposals else {}
     indices = {call['call_id']: i for i, call in enumerate(ledger)} if roles else {}
+    groups = memory.get('match_rules', {}) if allow_proposals else {}
+    positions = {}
+    outputs = _contrast_sources(ledger, tools, len(ledger), positions) if groups else {}
     hints = []
     for tool in schemas:
         target = tool['tool_version']
-        if target not in roles and not any(target in table for table, _ in tables):
+        if target not in roles and target not in groups and not any(target in table for table, _ in tables):
             continue
         spec = tools[target]
         schema = function_schema(spec['code'], spec['name'])
@@ -807,6 +929,9 @@ def operands(memory, tools, schemas, ledger, *, allow_proposals=False, slot=None
             choices = {}
             if provisional and target in roles:
                 choices = role_choices(roles[target], available, indices, schema, blocked, slot, locations)
+            if provisional and target in groups:
+                choices = _match_choices(groups[target], outputs, positions, ledger, schema, blocked,
+                    slot, locations, match_audit)
             for version, path, field, *rivals in table.get(target, ()):
                 if field not in schema['required'] or field in blocked or (slot is not None and slot != field):
                     continue

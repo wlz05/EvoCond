@@ -370,6 +370,34 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(sweep['other_order_conflict']['rates']['min4'], dict(coverage=0, wrong_given_choice=None))
         cases.pop(task)
         self.assertIsNone(audit_script.order_panel(pool, banks, tools, dict(episodes=episodes), cases)['balanced_test_orders']['mean'])
+    def test_group_choice_sees_unreviewed_sources_before_scoring(self):
+        from control import evidence
+        a, b, c, target = (v*64 for v in 'abcd')
+        tools = {a: {}, b: {}, c: {}, target: dict(name='consume', code='def consume(x: int):\n    return x')}
+        family = [target, '/id', 'x', 'int', [a, b, c]]
+        pool = {evidence.canonical_hash(family): dict(family=family, questions={'1'*64: [3, 7], '2'*64: [5, 7]})}
+        banks, _ = evidence.fit_match_banks(evidence.new_operands(contrast=True), pool, 2)
+        prefix = [call_record(name, name, v, True, {}, {'id': i}) for i, (name, v) in enumerate(zip('abc', (a, b, c)))]
+        def panel(pair):
+            task = '3'*64
+            case = dict(consumer=dict(tool_version=target, argument='x'),
+                decision=dict(other_arguments_sha256=evidence.canonical_hash({})))
+            candidates, cells = [], {}
+            for label, call in zip(('correct', 'decoy'), pair, strict=True):
+                args = dict(x=call['result']['id'])
+                case[label] = dict(tool_version=call['tool_version'], occurrence=1, path='/id')
+                cells[label] = dict(arguments_sha256=evidence.canonical_hash(args))
+                candidates.append(dict(source=dict(call_id=call['call_id'], path='/id'),
+                    version=call['tool_version'], arguments=args))
+            data = dict(consumer=target, consumer_name='consume', slot='x', prefix=prefix,
+                history=[], catalog={}, candidates=candidates)
+            packet = dict(data=data, sha256=evidence.canonical_hash(data), votes=dict(recurrence=None, evocond=None))
+            receipt = dict(status='sensitive', choice=packet, cells=cells, recency='decoy')
+            test = dict(episodes={task: dict(source_substitution=receipt)})
+            return audit_script.match_panel(banks, tools, test, {task: case})['by_evidence']['complementary']
+        self.assertEqual(panel(prefix[:2])['decisions'], dict(singleton={'abstain': 1},
+            frequency={'correct': 1}, intersection={'correct': 1}))
+        self.assertEqual(panel(prefix[1:])['decisions']['intersection'], {'other': 1})
     def test_deployment_usage_requires_common_observations(self):
         attempts = {'base': dict(episodes={'a': {'metrics': {'elapsed_seconds': 2}}, 'b': {}}),
             'candidate': dict(episodes={'a': {'metrics': {'elapsed_seconds': 6}}, 'b': {'metrics': {'elapsed_seconds': 30}}})}
