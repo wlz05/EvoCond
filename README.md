@@ -204,6 +204,8 @@ The four candidate rules select A, B, the earlier call, or the later call. Conse
 
 The four rules cover all deterministic mappings from two observed orders to two sources. A conflict in one order rules out every complete mapping. The `conditional` bank learns a separate decision for each order. It offers a reference when at least two distinct successful training questions in the current order support the same source and all recorded separating outcomes in that order agree. Repeating a question leaves the support for each source unchanged. A question with opposite outcomes in a given order records a conflict there. The other order retains its own evidence. Recommendations remain provisional because future tasks can differ within either order.
 
+The `pooled` bank shares support across the two orders when both have been observed and every separating outcome in both orders selects the same producer. It counts the union of question IDs against the same minimum of two. For example, one question in each order can support the same reference. Repeating one question in both orders still supplies only one independent witness. When either order is unobserved or the orders disagree, the bank uses the per-order decision above. All banks use the same reference syntax. The pooling rule runs once when the bank is fitted.
+
 | Comparison | Question |
 | --- | --- |
 | `identity` vs `consensus` | What changes when an order-specific decision can replace an unconditional source? |
@@ -211,6 +213,7 @@ The four rules cover all deterministic mappings from two observed orders to two 
 | `localized` vs `conditional` (`min2`) | What does requiring a second independent question in the current order change in live execution? Both keep conflicts local. |
 | `min1` vs `min2`, `min4`, `min8` | How much source coverage and error change as same-order support rises? The recorded observations and admitted families are fixed. |
 | `consensus` vs `conditional` | What is the combined effect of changing the conflict scope and the minimum support? |
+| `conditional` vs `pooled` | Can the same number of independent questions cover more source choices when both observed orders agree on a producer? |
 
 **Existing traces.** Use the validation and test artifacts from the equal-count diagnostic above. A study judge manifest with a single `withheld` arm is accepted for validation. This pilot fits literal rules on successful validation questions and scores choices on untouched test prefixes without loading an actor.
 
@@ -219,24 +222,24 @@ python -B binding.py orderpilot --input "$validation_trace_attempt" --against "$
   --judge "$validation_judge" --checkpoint "$checkpoint" --output "$order_report" --run
 ```
 
-The pilot reports correct choices, wrong choices and abstentions for all four prespecified minimums on the same replay-sensitive test cases. It also reports the fraction of cases with a choice and the error rate among choices. The error rate is undefined for an arm with zero choices. The conflict breakdown separates disagreement in the current order from disagreement confined to the other order. The deployment minimum of two is fixed before test and the sweep is descriptive. Every point on the sweep uses the same family admission rule of at least two separating questions across both orders. The minimum of one varies support within an admitted family.
+The pilot reports correct choices, wrong choices and abstentions for all four prespecified minimums on the same replay-sensitive test cases. It also reports the fraction of cases with a choice and the error rate among choices. The error rate is undefined for an arm with zero choices. The conflict breakdown separates disagreement in the current order from disagreement confined to the other order. The deployment minimum of two is fixed before test and the sweep is descriptive. Every point on the sweep uses the same family admission rule of at least two separating questions across both orders. The minimum of one varies support within an admitted family. The `agreement_pooling` section shows how the two banks differ on exactly the same prefixes and scores the additional recommendations.
 
-**Full deployment.** Train the `witnesses` suite with this revision. Use its final checkpoint, hints-withheld source replay and sealed cases as above. The four order banks are fitted from the same training pool at the training barriers. Compatible saved traces can supply the pilot. Each deployment arm requires its published bank. For older checkpoints, pass the attempts for the banks actually published and use the corresponding judge arm labels.
+**Full deployment.** Train the `witnesses` suite with this revision. Use its final checkpoint, hints-withheld source replay and sealed cases as above. The order banks are fitted from the same training pool at the training barriers. Compatible saved traces can supply the pilot. Each deployment arm requires its published bank. For older checkpoints, pass the attempts for the banks actually published and use the corresponding judge arm labels.
 
 ```bash
-for arm in identity consensus localized conditional; do
+for arm in identity consensus localized conditional pooled; do
   python -B experiment.py evaluate --root "$run_root" --arm teacher --resume "$checkpoint" \
     --split test --allow-test --operand-probe deployed --source-probe "$cases" \
     --witness-arm "$arm" --run || break
 done
 python -B binding.py orderfinal --input "$identity_attempt" --against "$consensus_attempt" \
-  --localized "$localized_attempt" --conditional "$conditional_attempt" \
+  --localized "$localized_attempt" --conditional "$conditional_attempt" --pooled "$pooled_attempt" \
   --source-replay "$source_replay_attempt" \
   --judge "$order_judge" --checkpoint "$checkpoint" \
   --output "$order_final_report" --run
 ```
 
-Score the deployments together under judge arms `identity`, `consensus`, `localized` and `conditional`. Read full-split paired pass@1 with tool calls, measured tokens and elapsed time. Usage means use questions with observations in every arm for that metric and report missing counts. The deployment report counts joint changes in the realized parameter choice, the consumer predicate and whole-task success for each component contrast across reviewed questions, including unreached calls. The replay panel scores the same frozen prefixes for all banks alongside always taking the latest result. The `reversed_order` group contains families seen in one training order and encountered in the opposite order at test time. The balanced summary gives equal weight to both observed test orders within a family, then equal weight to each family represented in both orders. Its mean is null if none qualify. These strata describe naturally occurring orders. A causal effect of changing order would require executing both admissible orders from the same initial state.
+Score the deployments together under the same arm labels used in the launch. Read full-split paired pass@1 with tool calls, measured tokens and elapsed time. Usage means use questions with observations in every arm for that metric and report missing counts. The deployment report counts joint changes in the realized parameter choice, the consumer predicate and whole-task success for each component contrast across reviewed questions, including unreached calls. The replay panel scores the same frozen prefixes for all banks alongside always taking the latest result. The `reversed_order` group contains families seen in one training order and encountered in the opposite order at test time. The balanced summary gives equal weight to both observed test orders within a family, then equal weight to each family represented in both orders. Its mean is null if none qualify. These strata describe naturally occurring orders. A causal effect of changing order would require executing both admissible orders from the same initial state.
 
 ### ToolGraph-style scoring protocol
 

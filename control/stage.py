@@ -128,7 +128,7 @@ class Engine:
                 raise ValueError('Matched witness arms require a shared explicit-only bank')
             if arm in evidence.ORDER_ARMS:
                 banks, support = evidence.fit_role_banks(base, self.witness_pool, self.options['limit'],
-                    conditional='conditional' in self.witness_bank_hashes, localized='localized' in self.witness_bank_hashes)
+                    arms=tuple(name for name in evidence.ORDER_ARMS if name in self.witness_bank_hashes))
             else:
                 banks, support = evidence.fit_witness_banks(base, self.witness_pool, self.options['limit'])
             if arm not in banks or any(dynamic.digest(bank) != self.witness_bank_hashes.get(name) for name, bank in banks.items()):
@@ -555,7 +555,7 @@ class Engine:
                 witness_fit = dict(bank_hashes={arm: dynamic.digest(bank) for arm, bank in banks.items()}, support=support)
                 if all('orders' in row for row in pool.values()):
                     roles, witness_fit['order_support'] = evidence.fit_role_banks(
-                        registry['operands'], pool, self.options['limit'], conditional=True, localized=True)
+                        registry['operands'], pool, self.options['limit'], arms=evidence.ORDER_ARMS)
                     witness_fit['bank_hashes'].update({arm: dynamic.digest(bank) for arm, bank in roles.items()})
         labels = [row for row in self.logs if row['snapshot'] == self.snapshot]
         report = dict(format=FORMAT, phase=self.phase, snapshot=self.snapshot, base_questions=len(groups), adoption_protocol=bandit.PROTOCOL,
@@ -703,7 +703,7 @@ class Engine:
                 raise ValueError('Invalid witness training rollout and tool totals')
             hashes = state.get('witness_bank_hashes')
             supported = tuple(set(evidence.WITNESS_ARMS+arms) for arms in
-                ((), evidence.ROLE_ARMS, (*evidence.ROLE_ARMS, 'conditional'), evidence.ORDER_ARMS))
+                ((), evidence.ROLE_ARMS, (*evidence.ROLE_ARMS, 'conditional'), evidence.ORDER_ARMS[:-1], evidence.ORDER_ARMS))
             if (not isinstance(hashes, dict) or (state['phase'] or hashes) and set(hashes) not in supported
                     or any(not isinstance(value, str) or evidence.VERSION.fullmatch(value) is None for value in hashes.values())):
                 raise ValueError('Invalid published witness bank hashes')

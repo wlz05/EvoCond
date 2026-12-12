@@ -350,10 +350,15 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(panel['balanced_test_orders']['families'], 1)
         self.assertEqual(panel['balanced_test_orders']['mean']['identity']['wrong'], .5)
         self.assertEqual(panel['balanced_test_orders']['mean']['consensus']['abstain'], .5)
+        evidence.record_witnesses(pool, [(pair, 'separated')], 'f'*64, {pair: {right}})
+        banks, _ = evidence.fit_role_banks(evidence.new_operands(contrast=True), pool, 5, arms=evidence.ORDER_ARMS)
+        report = audit_script.order_panel(pool, banks, tools, dict(episodes=episodes), cases)['agreement_pooling']
+        self.assertEqual(report['added_choices'], 1)
+        self.assertEqual(report['changed']['decisions'], {'conditional': {'abstain': 1}, 'pooled': {'wrong': 1}})
         reverse_winner = (target, right, '/id', 'x', left)
         evidence.record_witnesses(pool, [(pair, 'separated'), (reverse_winner, 'separated')], 'f'*64,
             {pair: {right}, reverse_winner: {right}})
-        banks, _ = evidence.fit_role_banks(evidence.new_operands(contrast=True), pool, 5, conditional=True, localized=True)
+        banks, _ = evidence.fit_role_banks(evidence.new_operands(contrast=True), pool, 5, arms=evidence.ORDER_ARMS)
         panel = audit_script.order_panel(pool, banks, tools, dict(episodes=episodes), cases, support_grid=True)
         sweep = panel['support_sweep']['by_conflict']
         self.assertEqual(sweep['other_order_conflict']['decisions']['consensus'], {'abstain': 2})

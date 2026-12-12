@@ -272,7 +272,7 @@ class TransitionTests(unittest.TestCase):
             evidence.record_witnesses(pool, candidates, base, orders)
             evidence.validate_witness_pool(pool)
         def hints(arm, prefix):
-            banks, _ = evidence.fit_role_banks(new_operands(contrast=True), pool, 8, conditional=True, localized=True)
+            banks, _ = evidence.fit_role_banks(new_operands(contrast=True), pool, 8, arms=evidence.ORDER_ARMS)
             return [row['value'][REFERENCE]['call_id'] for row in operands(banks[arm], tools, schemas, prefix, allow_proposals=True)]
         observe([a, b], 13, 'd'*64, frontier=1)
         self.assertEqual(pool, {})
@@ -282,11 +282,13 @@ class TransitionTests(unittest.TestCase):
         observe([a, b], 13, 'e'*64)
         self.assertEqual(hints('consensus', [a, b]), ['a'])
         self.assertEqual(hints('consensus', [b, a]), [])
+        self.assertEqual(hints('pooled', [b, a]), [])
         self.assertEqual(hints('identity', [b, a]), ['a'])
         observe([b, a], 11, 'f'*64)
         self.assertEqual(hints('consensus', [b, a]), ['z'])
         self.assertEqual(hints('localized', [b, a]), ['z'])
         self.assertEqual(hints('conditional', [b, a]), [])
+        self.assertEqual(hints('pooled', [b, a]), [])
         self.assertEqual(hints('identity', [a, b]), [])
         duplicate = call_record('again', 'right', right, True, {'id': 9}, {'value': 21})
         self.assertEqual(hints('consensus', [a, b, duplicate]), [])
@@ -301,6 +303,22 @@ class TransitionTests(unittest.TestCase):
         next(iter(corrupt.values()))['orders'].clear()
         with self.assertRaises(ValueError):
             evidence.validate_witness_pool(corrupt)
+    def test_agreement_pooling_requires_both_orders_and_distinct_questions(self):
+        left, right, target = ('a'*64, 'b'*64, 'c'*64)
+        link = (target, left, '/value', 'x', right)
+        reversed_link = (target, right, '/value', 'x', left)
+        pool = {}
+        arms = evidence.ORDER_ARMS
+        def rules(arm):
+            banks, _ = evidence.fit_role_banks(new_operands(contrast=True), pool, 8, arms=arms)
+            return [row[-2:] for row in banks[arm]['role_rules'].get(target, ())]
+        evidence.record_witnesses(pool, [(link, 'separated')], 'd'*64, {link: {left, right}})
+        self.assertEqual(rules('pooled'), [])
+        evidence.record_witnesses(pool, [(link, 'separated')], 'e'*64, {link: {left}})
+        self.assertEqual(rules('conditional'), [[0, None]])
+        self.assertEqual(rules('pooled'), [[0, 0]])
+        evidence.record_witnesses(pool, [(reversed_link, 'separated')], 'f'*64, {reversed_link: {right}})
+        self.assertEqual(rules('pooled'), [[0, None]])
     def test_previous_confirmation_without_exposure_receipt_is_a_proposal(self):
         tools = {'a'*64: {}, 'b'*64: dict(name='consumer', code='def consumer(x: int):\n    return x')}
         previous = dict(format=EXPOSED_BINDINGS, targets={'b'*64: [['a'*64, '/value', 'x']]}, proposals={},
